@@ -1,0 +1,37 @@
+{
+  "stack": "nextjs-react",
+  "display_name": "Next.js / React",
+  "detect_files": ["next.config.js", "next.config.mjs", "next.config.ts", "vite.config.ts", "vite.config.js"],
+  "detect_packages": ["next", "react"],
+  "gates": [
+    {
+      "name": "lint",
+      "script_key": "lint",
+      "fallback_command": "npx eslint . --max-warnings=0",
+      "required": true
+    },
+    {
+      "name": "typecheck",
+      "script_key": "typecheck",
+      "fallback_command": "npx tsc --noEmit",
+      "required": true
+    },
+    {
+      "name": "test",
+      "script_key": "test",
+      "fallback_command": null,
+      "required": false
+    },
+    {
+      "name": "build",
+      "script_key": "build",
+      "fallback_command": "npm run build",
+      "required": true
+    }
+  ],
+  "conventions": [
+    "Follow existing App Router vs Pages Router conventions.",
+    "Validate all form inputs and API payloads with the project's existing validator (e.g. Zod/Yup).",
+    "Protect routes and UI actions using the existing permission/auth hook or middleware."
+  ]
+}

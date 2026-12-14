@@ -1,0 +1,43 @@
+services:
+  office-backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: crass-office-backend
+    restart: unless-stopped
+    ports:
+      - "${OFFICE_BACKEND_PORT:-8100}:8100"
+    env_file:
+      - .env
+    environment:
+      - DATABASE_PATH=/app/data/office.db
+      - WORKSPACES_ROOT=/workspaces
+      - TEMPLATES_DIR=/app/templates
+      - OLLAMA_BASE_URL=${DOCKER_OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./data:/app/data
+      - ./templates:/app/templates:ro
+      - ${PROJECTS_ROOT:-D:/Projects}:/workspaces
+
+  # Phase 4 will add the React + Nginx Alpine visual dashboard container here.
+  # office-ui:
+  #   build: ./frontend
+  #   ports: ["${OFFICE_UI_PORT:-3100}:80"]
+  #   depends_on: [office-backend]
+
+  # Optional containerized Ollama for Linux/Cloud/GPU servers:
+  # Run with: docker compose --profile with-ollama up -d
+  ollama:
+    image: ollama/ollama:latest
+    container_name: crass-ollama
+    profiles: ["with-ollama"]
+    restart: unless-stopped
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_models:/root/.ollama
+
+volumes:
+  ollama_models:

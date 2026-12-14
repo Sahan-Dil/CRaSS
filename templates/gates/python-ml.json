@@ -1,0 +1,31 @@
+{
+  "stack": "python-ml",
+  "display_name": "Python / FastAPI / ML",
+  "detect_files": ["pyproject.toml", "requirements.txt", "setup.py"],
+  "detect_packages": ["fastapi", "pytest", "torch", "scikit-learn", "pandas"],
+  "gates": [
+    {
+      "name": "syntax",
+      "script_key": null,
+      "fallback_command": "python -m compileall -q .",
+      "required": true
+    },
+    {
+      "name": "lint",
+      "script_key": null,
+      "fallback_command": "ruff check .",
+      "required": false
+    },
+    {
+      "name": "test",
+      "script_key": null,
+      "fallback_command": "pytest -q",
+      "required": false
+    }
+  ],
+  "conventions": [
+    "Use type hints and Pydantic models for API/config schemas.",
+    "Keep ML data preprocessing, training, and inference code cleanly separated and reproducible (fixed random seeds, explicit model paths).",
+    "Document any added Python dependencies and environment variables in PROJECT_HANDBOOK.md."
+  ]
+}

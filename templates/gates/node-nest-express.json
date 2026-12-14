@@ -1,0 +1,37 @@
+{
+  "stack": "node-nest-express",
+  "display_name": "Node.js / NestJS / Express",
+  "detect_files": ["nest-cli.json", "tsconfig.build.json"],
+  "detect_packages": ["@nestjs/core", "express", "fastify"],
+  "gates": [
+    {
+      "name": "lint",
+      "script_key": "lint",
+      "fallback_command": "npx eslint .",
+      "required": true
+    },
+    {
+      "name": "typecheck",
+      "script_key": "typecheck",
+      "fallback_command": "npx tsc --noEmit",
+      "required": true
+    },
+    {
+      "name": "test",
+      "script_key": "test",
+      "fallback_command": null,
+      "required": true
+    },
+    {
+      "name": "build",
+      "script_key": "build",
+      "fallback_command": "npm run build",
+      "required": true
+    }
+  ],
+  "conventions": [
+    "Follow existing controller -> service -> repository/model separation.",
+    "Validate all request DTOs (class-validator / zod / joi) and return consistent error payloads.",
+    "Every new endpoint MUST include auth/permission guards and log migration scripts in PROJECT_HANDBOOK.md."
+  ]
+}

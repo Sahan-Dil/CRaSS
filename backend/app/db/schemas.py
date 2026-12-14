@@ -1,0 +1,163 @@
+from enum import Enum
+from typing import Any, Literal, Optional
+from pydantic import BaseModel, Field
+
+
+class TaskStatus(str, Enum):
+    BACKLOG = "backlog"
+    PLANNING = "planning"
+    IN_PROGRESS = "in_progress"
+    GATE_CHECK = "gate_check"
+    QA_VERIFY = "qa_verify"
+    TL_REVIEW = "tl_review"
+    HUMAN_REVIEW = "human_review"
+    CHANGES_REQUESTED = "changes_requested"
+    DOCUMENTING = "documenting"
+    DONE = "done"
+    BLOCKED = "blocked"
+
+
+class TaskType(str, Enum):
+    FEATURE = "feature"
+    BUGFIX = "bugfix"
+    INCIDENT_DEBUG = "incident_debug"
+    DB_SYNC = "db_sync"
+
+
+class AgentRole(str, Enum):
+    TECH_LEAD = "tech_lead"
+    SSE = "sse"
+    SE = "se"
+    QA = "qa"
+    DEBUGGER = "debugger"
+    DOCUMENTER = "documenter"
+    HUMAN = "human"
+
+
+class ProjectCreate(BaseModel):
+    name: Optional[str] = Field(default=None, description="Friendly project name; defaults to folder name.")
+    path: str = Field(..., description="Absolute path to the project directory.")
+    scaffold_docs: bool = Field(
+        default=False,
+        description="If true, creates AGENTS.md and docs/PROJECT_HANDBOOK.md when missing.",
+    )
+
+
+class ProjectOut(BaseModel):
+    id: int
+    name: str
+    path: str
+    primary_stack: str
+    detected_tools: list[str]
+    package_manager: str
+    gates: list[dict[str, Any]]
+    default_branch: str
+    handbook_path: str
+    agents_md_path: str
+    vscode_uri: str
+    created_at: str
+    updated_at: str
+
+
+class TaskCreate(BaseModel):
+    project_id: int
+    parent_task_id: Optional[int] = None
+    title: str = Field(..., min_length=3, max_length=200)
+    description: str = ""
+    acceptance_criteria: str = ""
+    task_type: TaskType = TaskType.FEATURE
+    priority: int = Field(default=2, ge=1, le=5)
+    assigned_role: AgentRole = AgentRole.SSE
+    create_worktree: bool = False
+
+
+class TaskUpdate(BaseModel):
+    title: Optional[str] = None
+    description: Optional[str] = None
+    acceptance_criteria: Optional[str] = None
+    task_type: Optional[TaskType] = None
+    status: Optional[TaskStatus] = None
+    assigned_role: Optional[AgentRole] = None
+    priority: Optional[int] = Field(default=None, ge=1, le=5)
+    last_checkpoint: Optional[dict[str, Any]] = None
+
+
+class TaskOut(BaseModel):
+    id: int
+    project_id: int
+    parent_task_id: Optional[int]
+    title: str
+    description: str
+    acceptance_criteria: str
+    task_type: TaskType
+    status: TaskStatus
+    assigned_role: AgentRole
+    priority: int
+    branch_name: Optional[str]
+    worktree_path: Optional[str]
+    vscode_uri: Optional[str]
+    retry_count: int
+    local_tokens: int
+    cloud_tokens: int
+    estimated_cost_usd: float
+    last_checkpoint: dict[str, Any]
+    created_at: str
+    updated_at: str
+
+
+class LeadFeedbackCreate(BaseModel):
+    task_id: Optional[int] = None
+    content: str = Field(..., min_length=2)
+
+
+class AgentEventOut(BaseModel):
+    id: int
+    project_id: Optional[int]
+    task_id: Optional[int]
+    role: str
+    status: str
+    message: str
+    file_path: Optional[str]
+    model_tier: Optional[str]
+    created_at: str
+
+
+# ---- Phase 2: Router, Guardrails & Live Debugging Schemas ----
+
+
+class RouterSettingsUpdate(BaseModel):
+    enable_google_one_pro: Optional[bool] = None
+    prefer_free_tier: Optional[bool] = None
+    max_daily_cloud_cost_usd: Optional[float] = Field(default=None, ge=0.0, le=100.0)
+    max_task_cloud_tokens: Optional[int] = Field(default=None, ge=1000, le=5_000_000)
+    compress_logs_with_tier1: Optional[bool] = None
+
+
+class RouterCompleteRequest(BaseModel):
+    role: AgentRole = AgentRole.SE
+    prompt: str = Field(..., min_length=1)
+    system_prompt: str = "You are a concise, accurate software engineering specialist."
+    task_id: Optional[int] = None
+    project_id: Optional[int] = None
+    temperature: float = Field(default=0.1, ge=0.0, le=1.0)
+    max_tokens: int = Field(default=2048, ge=64, le=16384)
+    require_private: bool = False
+
+
+class LogCompressRequest(BaseModel):
+    raw_log: str = Field(..., min_length=1)
+    use_llm: bool = True
+    project_id: Optional[int] = None
+    task_id: Optional[int] = None
+
+
+class DebugTriageRequest(BaseModel):
+    project_id: Optional[int] = None
+    project_path: Optional[str] = None
+    symptom: str = Field(..., min_length=3, description="What broke in live / dev / DB sync?")
+    raw_logs: str = ""
+    environment: str = Field(default="production", description="local | staging | production")
+    issue_kind: Literal["auto", "live_error", "db_sync", "pipeline"] = "auto"
+    use_llm_diagnosis: bool = True
+    create_task: bool = False
+    require_private: bool = False

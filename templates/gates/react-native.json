@@ -1,0 +1,31 @@
+{
+  "stack": "react-native",
+  "display_name": "React Native / Expo",
+  "detect_files": ["app.json", "app.config.js", "app.config.ts", "metro.config.js"],
+  "detect_packages": ["react-native", "expo"],
+  "gates": [
+    {
+      "name": "lint",
+      "script_key": "lint",
+      "fallback_command": "npx eslint .",
+      "required": true
+    },
+    {
+      "name": "typecheck",
+      "script_key": "typecheck",
+      "fallback_command": "npx tsc --noEmit",
+      "required": true
+    },
+    {
+      "name": "test",
+      "script_key": "test",
+      "fallback_command": null,
+      "required": false
+    }
+  ],
+  "conventions": [
+    "Follow existing navigation structure (Expo Router vs React Navigation).",
+    "Keep iOS and Android styling/safe-area/keyboard handling consistent with existing screens.",
+    "Handle offline/loading/error states and permission checks cleanly on every screen."
+  ]
+}
