@@ -13,6 +13,16 @@ $VenvPython = Join-Path $BackendDir ".venv\Scripts\python.exe"
 # Ensure freshly installed agy (Google One Pro) & claude (Claude Code Pro) CLIs are always on PATH
 $env:Path = "$env:LOCALAPPDATA\agy\bin;$env:USERPROFILE\.local\bin;$env:Path"
 
+# Stop any stale CRaSS server already listening on port 8100 so updates always load cleanly
+$existing = Get-NetTCPConnection -LocalPort 8100 -State Listen -ErrorAction SilentlyContinue
+foreach ($conn in $existing) {
+    if ($conn.OwningProcess -and $conn.OwningProcess -ne $PID) {
+        Write-Host "[CRaSS] Stopping previous server on port 8100 (PID $($conn.OwningProcess))..." -ForegroundColor Yellow
+        Stop-Process -Id $conn.OwningProcess -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 400
+    }
+}
+
 if (-not (Test-Path (Join-Path $RepoRoot ".env"))) {
     Copy-Item (Join-Path $RepoRoot ".env.example") (Join-Path $RepoRoot ".env")
     Write-Host "[CRaSS] Created .env from .env.example. Add free/paid API keys or Pro toggles anytime." -ForegroundColor Yellow
