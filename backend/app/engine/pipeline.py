@@ -8,6 +8,7 @@ from app.db.database import OfficeDB
 from app.db.schemas import AgentRole, TaskStatus
 from app.engine.gates import run_quality_gates
 from app.engine.handbook import update_project_handbook
+from app.engine.indexer import load_workspace_knowledge
 from app.engine.skills import append_learned_skill, load_context_skills
 from app.engine.worktree import create_task_worktree, get_worktree_diff, is_git_repo
 from app.router.providers import MultiProviderRouter
@@ -124,6 +125,8 @@ async def run_task_pipeline(
     project_path = Path(project["path"])
     skills_dir = cfg.resolved_skills_dir()
     skills_context = load_context_skills(skills_dir, project["primary_stack"])
+    workspace_knowledge = load_workspace_knowledge(project_path, cfg.resolved_knowledge_dir())
+    saved_notes = project.get("context_notes") or ""
 
     agents_md = ""
     if (project_path / "AGENTS.md").exists():
@@ -133,16 +136,21 @@ async def run_task_pipeline(
     if hb_file.exists():
         handbook_md = hb_file.read_text(encoding="utf-8", errors="replace")[:2500]
 
-    # Ensure isolated branch worktree (if target is a Git repo)
+    # Ensure isolated branch worktree for single-repo roots, or bind workspace root for multi-repo roots
     worktree_path = Path(task["worktree_path"]) if task["worktree_path"] else project_path
-    if not task["worktree_path"] and is_git_repo(project_path):
-        wt = create_task_worktree(
-            project_path, task["id"], task["title"], base_branch=project["default_branch"]
-        )
-        worktree_path = Path(wt["worktree_path"])
-        task = db.update_task(
-            task_id, branch_name=wt["branch_name"], worktree_path=wt["worktree_path"]
-        ) or task
+    if not task["worktree_path"]:
+        if is_git_repo(project_path):
+            wt = create_task_worktree(
+                project_path, task["id"], task["title"], base_branch=project["default_branch"]
+            )
+            worktree_path = Path(wt["worktree_path"])
+            task = db.update_task(
+                task_id, branch_name=wt["branch_name"], worktree_path=wt["worktree_path"]
+            ) or task
+        else:
+            task = db.update_task(
+                task_id, branch_name="multi-repo-workspace", worktree_path=str(project_path.resolve())
+            ) or task
 
     repo_files = _list_repo_tree(worktree_path)
     checkpoint: dict[str, Any] = dict(task.get("last_checkpoint") or {})
@@ -170,6 +178,8 @@ async def run_task_pipeline(
             f"Repo Files:\n{chr(10).join(repo_files)}\n\n"
             f"Project AGENTS.md:\n{agents_md}\n\n"
             f"Project Handbook:\n{handbook_md}\n\n"
+            f"Workspace Indexed Knowledge:\n{workspace_knowledge}\n\n"
+            f"Saved Project Context Notes:\n{saved_notes}\n\n"
             f"Shared CRaSS Skills:\n{skills_context}"
         ),
         temperature=0.1,
@@ -217,6 +227,8 @@ async def run_task_pipeline(
             ),
             prompt=(
                 f"Task: {task['title']}\nPlan:\n{json.dumps(plan_data, indent=2)}\n"
+                f"Workspace Indexed Knowledge:\n{workspace_knowledge}\n"
+                f"Saved Project Context Notes:\n{saved_notes}\n"
                 f"Shared Skills:\n{skills_context}\n"
                 + (f"\nPrevious Gate Failure to Fix:\n{gate_error_feedback}" if gate_error_feedback else "")
             ),
@@ -259,13 +271,12 @@ async def run_task_pipeline(
             break
         gate_error_feedback = gate_report["failed_summary"]
 
-    # Capture uncommitted git diff (strictly NO git commit!)
+    # Capture uncommitted git diff across single repo or multi-repo child repos (strictly NO git commit!)
     diff_info = {"status": "", "diff_stat": "", "diff": ""}
-    if is_git_repo(worktree_path):
-        try:
-            diff_info = get_worktree_diff(worktree_path)
-        except Exception:
-            pass
+    try:
+        diff_info = get_worktree_diff(worktree_path)
+    except Exception:
+        pass
 
     # ---- Stage 4: QA Verification ----
     db.update_task(task_id, status=TaskStatus.QA_VERIFY, assigned_role=AgentRole.QA)

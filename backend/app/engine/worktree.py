@@ -98,21 +98,55 @@ def create_task_worktree(
     return {"branch_name": branch_name, "worktree_path": str(wt_path.resolve())}
 
 
+def _child_git_repos(root: Path) -> list[Path]:
+    repos: list[Path] = []
+    if not root.exists() or not root.is_dir():
+        return repos
+    for child in sorted(root.iterdir(), key=lambda p: p.name.lower()):
+        if child.is_dir() and not child.name.startswith(".") and is_git_repo(child):
+            repos.append(child)
+    return repos
+
+
 def get_worktree_diff(worktree_path: Path) -> dict[str, Any]:
     if not worktree_path.exists():
         raise WorktreeError(f"Worktree does not exist: {worktree_path}")
-    status = _run_git(worktree_path, ["status", "--short"])
-    diff_stat = _run_git(worktree_path, ["diff", "--stat"])
-    diff_text = _run_git(worktree_path, ["diff"])
+
+    if is_git_repo(worktree_path):
+        status = _run_git(worktree_path, ["status", "--short"])
+        diff_stat = _run_git(worktree_path, ["diff", "--stat"])
+        diff_text = _run_git(worktree_path, ["diff"])
+        return {
+            "status": status,
+            "diff_stat": diff_stat,
+            "diff": diff_text[:50000],
+        }
+
+    # Multi-repo workspace root: aggregate uncommitted status & diffs across all child Git repos
+    statuses: list[str] = []
+    stats: list[str] = []
+    diffs: list[str] = []
+    for repo in _child_git_repos(worktree_path):
+        st = _run_git(repo, ["status", "--short"])
+        if not st:
+            continue
+        statuses.append(f"[{repo.name}]\n{st}")
+        ds = _run_git(repo, ["diff", "--stat"])
+        if ds:
+            stats.append(f"[{repo.name}]\n{ds}")
+        df = _run_git(repo, ["diff"])
+        if df:
+            diffs.append(f"=== {repo.name} ===\n{df}")
+
     return {
-        "status": status,
-        "diff_stat": diff_stat,
-        "diff": diff_text[:50000],
+        "status": "\n".join(statuses),
+        "diff_stat": "\n".join(stats),
+        "diff": "\n\n".join(diffs)[:50000],
     }
 
 
 def remove_task_worktree(repo_path: Path, worktree_path: Path, force: bool = True) -> None:
-    if not worktree_path.exists():
+    if not worktree_path.exists() or worktree_path.resolve() == repo_path.resolve():
         return
     args = ["worktree", "remove"]
     if force:
@@ -123,7 +157,8 @@ def remove_task_worktree(repo_path: Path, worktree_path: Path, force: bool = Tru
 
 def commit_worktree_changes(worktree_path: Path, message: str) -> dict[str, str]:
     """
-    Explicitly stages and commits changes inside a task worktree.
+    Explicitly stages and commits changes inside a task worktree or dirty child repos
+    of a multi-repo workspace root.
     CRITICAL RULE: Must ONLY be called when the user explicitly requests a commit.
     """
     if not worktree_path.exists():
@@ -132,16 +167,37 @@ def commit_worktree_changes(worktree_path: Path, message: str) -> dict[str, str]
     if not clean_msg:
         raise WorktreeError("Commit message cannot be empty.")
 
-    status = _run_git(worktree_path, ["status", "--short"])
-    if not status:
-        raise WorktreeError("No uncommitted changes to commit in this branch.")
+    if is_git_repo(worktree_path):
+        status = _run_git(worktree_path, ["status", "--short"])
+        if not status:
+            raise WorktreeError("No uncommitted changes to commit in this branch.")
+        _run_git(worktree_path, ["add", "-A"])
+        _run_git(worktree_path, ["commit", "-m", clean_msg])
+        commit_hash = _run_git(worktree_path, ["rev-parse", "--short", "HEAD"])
+        branch = _run_git(worktree_path, ["rev-parse", "--abbrev-ref", "HEAD"])
+        return {
+            "branch": branch,
+            "commit_hash": commit_hash,
+            "message": clean_msg,
+        }
 
-    _run_git(worktree_path, ["add", "-A"])
-    _run_git(worktree_path, ["commit", "-m", clean_msg])
-    commit_hash = _run_git(worktree_path, ["rev-parse", "--short", "HEAD"])
-    branch = _run_git(worktree_path, ["rev-parse", "--abbrev-ref", "HEAD"])
+    # Multi-repo workspace root: commit dirty child repos
+    committed_repos: list[str] = []
+    for repo in _child_git_repos(worktree_path):
+        st = _run_git(repo, ["status", "--short"])
+        if not st:
+            continue
+        _run_git(repo, ["add", "-A"])
+        _run_git(repo, ["commit", "-m", clean_msg])
+        h = _run_git(repo, ["rev-parse", "--short", "HEAD"])
+        br = _run_git(repo, ["rev-parse", "--abbrev-ref", "HEAD"])
+        committed_repos.append(f"{repo.name}@{br}:{h}")
+
+    if not committed_repos:
+        raise WorktreeError("No uncommitted changes found in any child repo.")
+
     return {
-        "branch": branch,
-        "commit_hash": commit_hash,
+        "branch": ", ".join(committed_repos),
+        "commit_hash": committed_repos[0].split(":")[-1],
         "message": clean_msg,
     }
