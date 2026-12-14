@@ -120,3 +120,46 @@ export interface SkillSummary {
   size_bytes: number;
   preview: string;
 }
+
+export interface GitRepoInfo {
+  name: string;
+  path: string;
+  branch: string;
+  dirty_files: number;
+  remote_url: string;
+  github_repo: string;
+}
+
+export interface GitHubIssueItem {
+  number: number;
+  title: string;
+  state: string;
+  url: string;
+  labels?: Array<{ name: string }>;
+  createdAt?: string;
+}
+
+export interface GitHubPRItem {
+  number: number;
+  title: string;
+  state: string;
+  headRefName: string;
+  baseRefName: string;
+  url: string;
+  isDraft?: boolean;
+  mergeable?: string;
+  author?: { login?: string };
+}
+
+export interface PRReviewResult {
+  pr_number: number;
+  repo: string;
+  review: {
+    verdict: string;
+    summary: string;
+    critical_issues?: string[];
+    improvements?: string[];
+  };
+  review_markdown: string;
+  provider: string;
+}

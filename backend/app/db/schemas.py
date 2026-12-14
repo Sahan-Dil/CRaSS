@@ -222,3 +222,35 @@ class TaskApproveRequest(BaseModel):
 
 class TaskCommitRequest(BaseModel):
     message: str = Field(..., min_length=3, max_length=200)
+
+
+# ---- Phase 7: GitHub Issues/Cards, PR Create, AI PR Review & Explicit Merge ----
+
+
+class GitHubIssueCreateRequest(BaseModel):
+    repo: str = ""
+    title: str = Field(..., min_length=3, max_length=200)
+    body: str = ""
+    labels: list[str] = Field(default_factory=list)
+    project_board: str = ""
+
+
+class GitHubPRCreateRequest(BaseModel):
+    repo: str = ""
+    title: str = Field(..., min_length=3, max_length=200)
+    body: str = ""
+    base_branch: str = ""
+    draft: bool = False
+    push_branch_first: bool = True
+
+
+class GitHubPRReviewRequest(BaseModel):
+    repo: str = ""
+    post_to_github: bool = False
+    require_private: bool = False
+
+
+class GitHubPRMergeRequest(BaseModel):
+    repo: str = ""
+    method: Literal["squash", "merge", "rebase"] = "squash"
+    delete_branch: bool = False

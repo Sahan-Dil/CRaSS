@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
-import { BookOpen, Building2, ListTodo } from "lucide-react";
+import { BookOpen, Building2, GitPullRequest, ListTodo } from "lucide-react";
 import { api } from "./api";
 import { ChatPanel } from "./components/ChatPanel";
+import { GitPanel } from "./components/GitPanel";
 import { OfficeFloorplan } from "./components/OfficeFloorplan";
 import { Sidebar } from "./components/Sidebar";
 import { SkillsPanel } from "./components/SkillsPanel";
@@ -25,7 +26,7 @@ export function App() {
   const [wsConnected, setWsConnected] = useState(false);
   const [sending, setSending] = useState(false);
   const [showRightPanel, setShowRightPanel] = useState(true);
-  const [rightTab, setRightTab] = useState<"office" | "tasks" | "skills">("office");
+  const [rightTab, setRightTab] = useState<"office" | "tasks" | "git" | "skills">("office");
   const [toast, setToast] = useState<{ msg: string; isError: boolean } | null>(null);
 
   const notify = useCallback((msg: string, isError = false) => {
@@ -203,13 +204,19 @@ export function App() {
               active={rightTab === "office"}
               onClick={() => setRightTab("office")}
               icon={<Building2 className="h-3.5 w-3.5" />}
-              label="Office Floor"
+              label="Floor"
             />
             <TabButton
               active={rightTab === "tasks"}
               onClick={() => setRightTab("tasks")}
               icon={<ListTodo className="h-3.5 w-3.5" />}
               label={`Tasks (${tasks.length})`}
+            />
+            <TabButton
+              active={rightTab === "git"}
+              onClick={() => setRightTab("git")}
+              icon={<GitPullRequest className="h-3.5 w-3.5" />}
+              label="Git/PR"
             />
             <TabButton
               active={rightTab === "skills"}
@@ -230,6 +237,16 @@ export function App() {
                 onRefresh={async () => {
                   await refreshProjectData(selectedProjectId);
                   await refreshCore();
+                }}
+                onNotify={notify}
+              />
+            )}
+            {rightTab === "git" && (
+              <GitPanel
+                project={selectedProject}
+                onTaskCreated={async () => {
+                  await refreshProjectData(selectedProjectId);
+                  setRightTab("tasks");
                 }}
                 onNotify={notify}
               />

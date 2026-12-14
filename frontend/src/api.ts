@@ -1,6 +1,10 @@
 import type {
   AgentEvent,
   ChatMessage,
+  GitHubIssueItem,
+  GitHubPRItem,
+  GitRepoInfo,
+  PRReviewResult,
   Project,
   ProviderStatusResponse,
   RouterSettings,
@@ -115,4 +119,65 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ title, lesson, project_name, stack }),
     }),
+
+  // Phase 7: Multi-Repo Git & GitHub Cards/Issues, PR Create, AI PR Review & Merge
+  listGitRepos: (projectId: number) =>
+    req<GitRepoInfo[]>(`/api/projects/${projectId}/git/repos`),
+  listGitIssues: (projectId: number, repo = "") =>
+    req<GitHubIssueItem[]>(
+      `/api/projects/${projectId}/git/issues?repo=${encodeURIComponent(repo)}`
+    ),
+  createGitIssue: (
+    projectId: number,
+    repo: string,
+    title: string,
+    body: string,
+    labels: string[],
+    project_board: string
+  ) =>
+    req<{ number: number | null; title: string; url: string }>(
+      `/api/projects/${projectId}/git/issues`,
+      {
+        method: "POST",
+        body: JSON.stringify({ repo, title, body, labels, project_board }),
+      }
+    ),
+  listGitPRs: (projectId: number, repo = "") =>
+    req<GitHubPRItem[]>(
+      `/api/projects/${projectId}/git/prs?repo=${encodeURIComponent(repo)}`
+    ),
+  createGitPR: (
+    projectId: number,
+    repo: string,
+    title: string,
+    body: string,
+    base_branch: string,
+    draft: boolean
+  ) =>
+    req<{ number: number | null; title: string; url: string }>(
+      `/api/projects/${projectId}/git/prs`,
+      {
+        method: "POST",
+        body: JSON.stringify({ repo, title, body, base_branch, draft, push_branch_first: true }),
+      }
+    ),
+  reviewGitPR: (projectId: number, prNumber: number, repo: string, post_to_github = false) =>
+    req<PRReviewResult>(`/api/projects/${projectId}/git/prs/${prNumber}/review`, {
+      method: "POST",
+      body: JSON.stringify({ repo, post_to_github }),
+    }),
+  mergeGitPR: (
+    projectId: number,
+    prNumber: number,
+    repo: string,
+    method: "squash" | "merge" | "rebase" = "squash",
+    delete_branch = false
+  ) =>
+    req<{ merged: boolean; pr_number: number; method: string }>(
+      `/api/projects/${projectId}/git/prs/${prNumber}/merge`,
+      {
+        method: "POST",
+        body: JSON.stringify({ repo, method, delete_branch }),
+      }
+    ),
 };

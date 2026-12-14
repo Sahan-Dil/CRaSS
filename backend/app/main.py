@@ -14,6 +14,10 @@ from app.db.database import OfficeDB
 from app.db.schemas import (
     AgentEventOut,
     DebugTriageRequest,
+    GitHubIssueCreateRequest,
+    GitHubPRCreateRequest,
+    GitHubPRMergeRequest,
+    GitHubPRReviewRequest,
     LeadFeedbackCreate,
     LogCompressRequest,
     ProjectChatRequest,
@@ -34,6 +38,17 @@ from app.db.schemas import (
 )
 from app.engine.chatbot import handle_project_chat
 from app.engine.gates import run_quality_gates
+from app.engine.github_ops import (
+    GitHubOpsError,
+    create_github_issue,
+    create_github_pr,
+    list_github_issues,
+    list_github_prs,
+    list_project_git_repos,
+    merge_github_pr,
+    resolve_repo_path,
+    review_github_pr_with_tech_lead,
+)
 from app.engine.indexer import index_workspace_codebase
 from app.engine.pipeline import approve_task_and_update_handbook, run_task_pipeline
 from app.engine.scanner import scaffold_project_docs, scan_project
@@ -825,6 +840,171 @@ async def send_lead_feedback(project_id: int, payload: LeadFeedbackCreate) -> di
 @app.get("/api/projects/{project_id}/lead-feedback")
 async def list_lead_feedback(project_id: int) -> list[dict[str, Any]]:
     return get_db().list_lead_messages(project_id)
+
+
+# ------------------------------------------------------------------------------
+# Phase 7: Multi-Repo Git & GitHub Cards/Issues, PR Create, AI PR Review & Merge
+# ------------------------------------------------------------------------------
+
+
+@app.get("/api/projects/{project_id}/git/repos")
+async def api_git_repos(project_id: int) -> list[dict[str, Any]]:
+    project = get_db().get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return list_project_git_repos(Path(project["path"]))
+
+
+@app.get("/api/projects/{project_id}/git/issues")
+async def api_git_list_issues(
+    project_id: int,
+    repo: str = Query(default=""),
+    state: str = Query(default="open"),
+) -> list[dict[str, Any]]:
+    project = get_db().get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    try:
+        repo_path = resolve_repo_path(Path(project["path"]), repo)
+        return list_github_issues(repo_path, state=state)
+    except GitHubOpsError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/projects/{project_id}/git/issues")
+async def api_git_create_issue(
+    project_id: int, payload: GitHubIssueCreateRequest
+) -> dict[str, Any]:
+    project = get_db().get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    try:
+        repo_path = resolve_repo_path(Path(project["path"]), payload.repo)
+        issue = create_github_issue(
+            repo_path=repo_path,
+            title=payload.title,
+            body=payload.body,
+            labels=payload.labels,
+            project_board=payload.project_board,
+        )
+    except GitHubOpsError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    event = get_db().record_event(
+        role="sse",
+        status="issue_created",
+        message=f"Created GitHub card/issue #{issue.get('number') or ''} ({repo_path.name}): {issue['title']}",
+        project_id=project_id,
+        model_tier="deterministic",
+    )
+    await hub.broadcast({"type": "agent_event", "event": event})
+    return issue
+
+
+@app.get("/api/projects/{project_id}/git/prs")
+async def api_git_list_prs(
+    project_id: int,
+    repo: str = Query(default=""),
+    state: str = Query(default="open"),
+) -> list[dict[str, Any]]:
+    project = get_db().get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    try:
+        repo_path = resolve_repo_path(Path(project["path"]), repo)
+        return list_github_prs(repo_path, state=state)
+    except GitHubOpsError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/projects/{project_id}/git/prs")
+async def api_git_create_pr(
+    project_id: int, payload: GitHubPRCreateRequest
+) -> dict[str, Any]:
+    project = get_db().get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    try:
+        repo_path = resolve_repo_path(Path(project["path"]), payload.repo)
+        pr = create_github_pr(
+            repo_path=repo_path,
+            title=payload.title,
+            body=payload.body,
+            base_branch=payload.base_branch,
+            draft=payload.draft,
+            push_branch_first=payload.push_branch_first,
+        )
+    except GitHubOpsError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    event = get_db().record_event(
+        role="human",
+        status="pr_created",
+        message=f"Created PR #{pr.get('number') or ''} ({repo_path.name}): {pr['title']}",
+        project_id=project_id,
+        model_tier="deterministic",
+    )
+    await hub.broadcast({"type": "agent_event", "event": event})
+    return pr
+
+
+@app.post("/api/projects/{project_id}/git/prs/{pr_number}/review")
+async def api_git_review_pr(
+    project_id: int, pr_number: int, payload: GitHubPRReviewRequest = GitHubPRReviewRequest()
+) -> dict[str, Any]:
+    project = get_db().get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    try:
+        repo_path = resolve_repo_path(Path(project["path"]), payload.repo)
+        result = await review_github_pr_with_tech_lead(
+            db=get_db(),
+            router=get_router(),
+            cfg=settings,
+            project_id=project_id,
+            repo_path=repo_path,
+            pr_number=pr_number,
+            post_to_github=payload.post_to_github,
+            require_private=payload.require_private,
+        )
+    except GitHubOpsError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except BudgetExceededError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except NoAvailableProviderError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    await hub.broadcast({"type": "agent_event", "event": result["event"]})
+    return result
+
+
+@app.post("/api/projects/{project_id}/git/prs/{pr_number}/merge")
+async def api_git_merge_pr(
+    project_id: int, pr_number: int, payload: GitHubPRMergeRequest = GitHubPRMergeRequest()
+) -> dict[str, Any]:
+    project = get_db().get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    try:
+        repo_path = resolve_repo_path(Path(project["path"]), payload.repo)
+        merged = merge_github_pr(
+            repo_path=repo_path,
+            pr_number=pr_number,
+            method=payload.method,
+            delete_branch=payload.delete_branch,
+        )
+    except GitHubOpsError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    event = get_db().record_event(
+        role="human",
+        status="pr_merged",
+        message=f"Owner merged PR #{pr_number} ({repo_path.name}) via {merged['method']}",
+        project_id=project_id,
+        model_tier="deterministic",
+    )
+    await hub.broadcast({"type": "agent_event", "event": event})
+    return merged
 
 
 @app.get("/api/events", response_model=list[AgentEventOut])

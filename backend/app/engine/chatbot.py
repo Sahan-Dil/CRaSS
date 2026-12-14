@@ -5,6 +5,12 @@ from typing import Any, Optional
 from app.config import Settings
 from app.db.database import OfficeDB
 from app.db.schemas import AgentRole, TaskType
+from app.engine.github_ops import (
+    get_github_pr_diff,
+    list_github_issues,
+    list_github_prs,
+    resolve_repo_path,
+)
 from app.engine.indexer import load_workspace_knowledge
 from app.engine.pipeline import EventEmitter, _extract_json, run_task_pipeline
 from app.engine.skills import append_learned_skill, load_context_skills
@@ -36,6 +42,9 @@ Format A - Call a tool:
 {"tool": "read_logs", "args": {"path": "", "tail_lines": 120}}
 {"tool": "run_readonly_sql", "args": {"query": "SELECT id, name, LENGTH(name) FROM m_group WHERE name LIKE '%ALUTHPARA%' LIMIT 20", "repo": ""}}
 {"tool": "run_command", "args": {"command": "npx jest tests/example.test.ts --runInBand", "cwd_subpath": "fused-backend"}}
+{"tool": "list_github_prs", "args": {"repo": ""}}
+{"tool": "get_pr_diff", "args": {"pr_number": 12, "repo": ""}}
+{"tool": "list_github_issues", "args": {"repo": ""}}
 {"tool": "save_context", "args": {"note": "Short verified fact about a module, repo, or DB table"}}
 
 Format B - Give your final verified answer (ONLY after inspecting the real files / DB):
@@ -195,6 +204,37 @@ async def _run_agentic_tool_chat(
                 f"Running command in {cwd_sub or '.'}: {cmd[:90]}", project["id"],
             )
             out = tool_run_command(workspace_root, command=cmd, cwd_subpath=cwd_sub)
+        elif tool_name == "list_github_prs":
+            rname = str(args.get("repo") or "")
+            await _emit_tool_event(
+                db, emit_cb, "tech_lead", "listing_prs",
+                f"Listing GitHub PRs in {rname or 'default repo'}", project["id"],
+            )
+            try:
+                out = {"prs": list_github_prs(resolve_repo_path(workspace_root, rname))}
+            except Exception as exc:
+                out = {"error": str(exc)}
+        elif tool_name == "get_pr_diff":
+            rname = str(args.get("repo") or "")
+            pr_num = int(args.get("pr_number") or 0)
+            await _emit_tool_event(
+                db, emit_cb, "tech_lead", "reading_pr_diff",
+                f"Reading PR #{pr_num} diff ({rname or 'default repo'})", project["id"],
+            )
+            try:
+                out = get_github_pr_diff(resolve_repo_path(workspace_root, rname), pr_num)
+            except Exception as exc:
+                out = {"error": str(exc)}
+        elif tool_name == "list_github_issues":
+            rname = str(args.get("repo") or "")
+            await _emit_tool_event(
+                db, emit_cb, "sse", "listing_issues",
+                f"Listing GitHub issues/cards in {rname or 'default repo'}", project["id"],
+            )
+            try:
+                out = {"issues": list_github_issues(resolve_repo_path(workspace_root, rname))}
+            except Exception as exc:
+                out = {"error": str(exc)}
         elif tool_name == "save_context":
             note = str(args.get("note") or "").strip()
             if note:
