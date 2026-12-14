@@ -14,18 +14,34 @@ from app.db.schemas import (
     DebugTriageRequest,
     LeadFeedbackCreate,
     LogCompressRequest,
+    ProjectChatRequest,
     ProjectCreate,
     ProjectOut,
     RouterCompleteRequest,
     RouterSettingsUpdate,
+    SkillAppendRequest,
+    TaskApproveRequest,
+    TaskCommitRequest,
     TaskCreate,
     TaskOut,
+    TaskRunRequest,
     TaskStatus,
     TaskUpdate,
+    WorkspaceProjectCreateRequest,
+    WorkspaceSelectRequest,
 )
+from app.engine.chatbot import handle_project_chat
+from app.engine.gates import run_quality_gates
+from app.engine.pipeline import approve_task_and_update_handbook, run_task_pipeline
 from app.engine.scanner import scaffold_project_docs, scan_project
+from app.engine.skills import append_learned_skill, list_skills, read_skill
+from app.engine.workspace import (
+    create_project_in_workspace,
+    discover_workspace_directories,
+)
 from app.engine.worktree import (
     WorktreeError,
+    commit_worktree_changes,
     create_task_worktree,
     get_worktree_diff,
     remove_task_worktree,
@@ -93,7 +109,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="CRaSS Virtual AI Engineering Office",
-    version="0.2.0-phase2",
+    version="0.3.0-phase3",
     lifespan=lifespan,
 )
 
@@ -111,9 +127,11 @@ async def health() -> dict[str, Any]:
     rt = get_router().get_runtime_settings()
     return {
         "status": "ok",
-        "phase": 2,
+        "phase": 3,
         "hardware_profile": settings.hardware_profile,
+        "claude_code_pro_enabled": rt["enable_claude_code_pro"],
         "google_one_pro_enabled": rt["enable_google_one_pro"],
+        "workspace_root": rt["workspace_root"],
         "database": str(get_db().db_path),
     }
 
@@ -123,7 +141,7 @@ async def system_status() -> dict[str, Any]:
     """Reports local tool availability, active hardware profile, Ollama status, and provider pool."""
     tools = {
         name: shutil.which(name) is not None
-        for name in ("git", "docker", "python", "node", "npm", "ollama", "code")
+        for name in ("git", "docker", "python", "node", "npm", "ollama", "code", "claude")
     }
     ollama_reachable = False
     ollama_models: list[str] = []
@@ -150,7 +168,107 @@ async def system_status() -> dict[str, Any]:
 
 
 # ------------------------------------------------------------------------------
-# Phase 2: Multi-Provider Router, Live Google One Pro Toggle & Guardrails
+# Workspace Root & Multi-Project Creator API
+# ------------------------------------------------------------------------------
+
+
+@app.get("/api/workspace")
+async def get_workspace() -> dict[str, Any]:
+    rt = get_router().get_runtime_settings()
+    root_path = Path(rt["workspace_root"])
+    discovered = discover_workspace_directories(root_path)
+    registered = get_db().list_projects()
+    registered_paths = {str(Path(p["path"]).resolve()).lower(): p["id"] for p in registered}
+    for d in discovered:
+        d["registered_project_id"] = registered_paths.get(str(Path(d["path"]).resolve()).lower())
+    return {
+        "workspace_root": str(root_path),
+        "exists": root_path.exists() and root_path.is_dir(),
+        "directories": discovered,
+        "registered_projects": registered,
+    }
+
+
+@app.post("/api/workspace/select")
+async def select_workspace(payload: WorkspaceSelectRequest) -> dict[str, Any]:
+    target = Path(payload.workspace_root).resolve()
+    target.mkdir(parents=True, exist_ok=True)
+    updated = get_router().update_runtime_settings({"workspace_root": str(target)})
+    return {
+        "workspace_root": updated["workspace_root"],
+        "directories": discover_workspace_directories(target),
+    }
+
+
+@app.post("/api/workspace/create-project", response_model=ProjectOut)
+async def workspace_create_project(payload: WorkspaceProjectCreateRequest) -> dict[str, Any]:
+    rt = get_router().get_runtime_settings()
+    ws_root = Path(rt["workspace_root"])
+    try:
+        created = create_project_in_workspace(
+            workspace_root=ws_root,
+            name=payload.name,
+            stack=payload.stack,
+            templates_dir=settings.resolved_templates_dir(),
+            init_git=payload.init_git,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    scan = created["scan"]
+    project = get_db().upsert_project(
+        name=created["name"],
+        path=created["path"],
+        primary_stack=scan["primary_stack"],
+        detected_tools=scan["detected_tools"],
+        package_manager=scan["package_manager"],
+        gates=scan["gates"],
+        default_branch=scan["default_branch"],
+    )
+    event = get_db().record_event(
+        role="sse",
+        status="project_created",
+        message=f"Created new project '{project['name']}' ({project['primary_stack']}) inside workspace",
+        project_id=project["id"],
+        model_tier="deterministic",
+    )
+    await hub.broadcast({"type": "agent_event", "event": event})
+    return project
+
+
+# ------------------------------------------------------------------------------
+# Central Shared CRaSS Skills API (Updated Inside Main Repo)
+# ------------------------------------------------------------------------------
+
+
+@app.get("/api/skills")
+async def api_list_skills() -> list[dict[str, Any]]:
+    return list_skills(settings.resolved_skills_dir())
+
+
+@app.get("/api/skills/{name}")
+async def api_get_skill(name: str) -> dict[str, Any]:
+    try:
+        content = read_skill(settings.resolved_skills_dir(), name)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"name": Path(name).stem, "content": content}
+
+
+@app.post("/api/skills/learn")
+async def api_learn_skill(payload: SkillAppendRequest) -> dict[str, Any]:
+    return append_learned_skill(
+        skills_dir=settings.resolved_skills_dir(),
+        title=payload.title,
+        lesson=payload.lesson,
+        project_name=payload.project_name,
+        stack=payload.stack,
+        skill_file=payload.skill_file,
+    )
+
+
+# ------------------------------------------------------------------------------
+# Multi-Provider Router, Live Pro Toggles & Guardrails API
 # ------------------------------------------------------------------------------
 
 
@@ -166,7 +284,8 @@ async def update_router_settings(payload: RouterSettingsUpdate) -> dict[str, Any
         role="tech_lead",
         status="config_updated",
         message=(
-            f"Updated router toggles: Google One Pro={'ON' if updated['enable_google_one_pro'] else 'OFF'}, "
+            f"Updated router toggles: Claude Pro={'ON' if updated['enable_claude_code_pro'] else 'OFF'}, "
+            f"Google One Pro={'ON' if updated['enable_google_one_pro'] else 'OFF'}, "
             f"Prefer Free={'ON' if updated['prefer_free_tier'] else 'OFF'}, "
             f"Daily Cap=${updated['max_daily_cloud_cost_usd']:.2f}"
         ),
@@ -223,7 +342,7 @@ async def router_compress_log(payload: LogCompressRequest) -> dict[str, Any]:
 
 
 # ------------------------------------------------------------------------------
-# Phase 2: Live Incident & DB-Sync Debugger Triage
+# Live Incident & DB-Sync Debugger Triage API
 # ------------------------------------------------------------------------------
 
 
@@ -250,7 +369,7 @@ async def debug_triage(payload: DebugTriageRequest) -> dict[str, Any]:
 
 
 # ------------------------------------------------------------------------------
-# Projects API (Point CRaSS at ANY project directory)
+# Projects & Context Chatbot API
 # ------------------------------------------------------------------------------
 
 
@@ -320,8 +439,37 @@ async def delete_project(project_id: int) -> dict[str, Any]:
     return {"deleted": True, "project_id": project_id}
 
 
+@app.get("/api/projects/{project_id}/chat")
+async def get_project_chat(project_id: int, limit: int = Query(default=60, ge=1, le=200)) -> list[dict[str, Any]]:
+    if not get_db().get_project(project_id):
+        raise HTTPException(status_code=404, detail="Project not found")
+    return get_db().list_chat_messages(project_id, limit=limit)
+
+
+@app.post("/api/projects/{project_id}/chat")
+async def post_project_chat(project_id: int, payload: ProjectChatRequest) -> dict[str, Any]:
+    if not get_db().get_project(project_id):
+        raise HTTPException(status_code=404, detail="Project not found")
+    try:
+        return await handle_project_chat(
+            db=get_db(),
+            router=get_router(),
+            cfg=settings,
+            project_id=project_id,
+            message=payload.message,
+            mode=payload.mode,
+            raw_logs=payload.raw_logs,
+            require_private=payload.require_private,
+            emit_cb=hub.broadcast,
+        )
+    except BudgetExceededError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except NoAvailableProviderError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
 # ------------------------------------------------------------------------------
-# Persistent Multi-Project Tasks & Isolated Worktrees API
+# Persistent Multi-Project Tasks, Pipeline Execution, Approval & Explicit Commit
 # ------------------------------------------------------------------------------
 
 
@@ -401,6 +549,76 @@ async def update_task(task_id: int, payload: TaskUpdate) -> dict[str, Any]:
     )
     await hub.broadcast({"type": "agent_event", "event": event})
     return task
+
+
+@app.post("/api/tasks/{task_id}/run")
+async def run_task(task_id: int, payload: TaskRunRequest = TaskRunRequest()) -> dict[str, Any]:
+    if not get_db().get_task(task_id):
+        raise HTTPException(status_code=404, detail="Task not found")
+    try:
+        return await run_task_pipeline(
+            db=get_db(),
+            router=get_router(),
+            cfg=settings,
+            task_id=task_id,
+            require_private=payload.require_private,
+            run_gates=payload.run_gates,
+            emit_cb=hub.broadcast,
+        )
+    except BudgetExceededError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except NoAvailableProviderError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.post("/api/tasks/{task_id}/gates")
+async def run_task_gates(task_id: int) -> dict[str, Any]:
+    task = get_db().get_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    project = get_db().get_project(task["project_id"])
+    assert project is not None
+    target = Path(task["worktree_path"]) if task["worktree_path"] else Path(project["path"])
+    return run_quality_gates(target, project["gates"])
+
+
+@app.post("/api/tasks/{task_id}/approve")
+async def approve_task(task_id: int, payload: TaskApproveRequest = TaskApproveRequest()) -> dict[str, Any]:
+    if not get_db().get_task(task_id):
+        raise HTTPException(status_code=404, detail="Task not found")
+    return approve_task_and_update_handbook(
+        db=get_db(),
+        cfg=settings,
+        task_id=task_id,
+        short_summary=payload.short_summary,
+        dependencies=payload.dependencies,
+        migrations=payload.migrations,
+        permissions=payload.permissions,
+        learned_lesson=payload.learned_lesson,
+    )
+
+
+@app.post("/api/tasks/{task_id}/commit")
+async def commit_task(task_id: int, payload: TaskCommitRequest) -> dict[str, Any]:
+    """Explicit owner-triggered commit on the task branch. Never invoked automatically."""
+    task = get_db().get_task(task_id)
+    if not task or not task["worktree_path"]:
+        raise HTTPException(status_code=404, detail="Task worktree not found")
+    try:
+        committed = commit_worktree_changes(Path(task["worktree_path"]), payload.message)
+    except WorktreeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    event = get_db().record_event(
+        role="human",
+        status="committed",
+        message=f"Owner committed {committed['commit_hash']} on {committed['branch']}: {committed['message']}",
+        project_id=task["project_id"],
+        task_id=task_id,
+        model_tier="deterministic",
+    )
+    await hub.broadcast({"type": "agent_event", "event": event})
+    return committed
 
 
 @app.post("/api/tasks/{task_id}/worktree", response_model=TaskOut)

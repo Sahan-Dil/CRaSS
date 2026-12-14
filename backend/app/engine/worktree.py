@@ -119,3 +119,29 @@ def remove_task_worktree(repo_path: Path, worktree_path: Path, force: bool = Tru
         args.append("--force")
     args.append(str(worktree_path))
     _run_git(repo_path, args)
+
+
+def commit_worktree_changes(worktree_path: Path, message: str) -> dict[str, str]:
+    """
+    Explicitly stages and commits changes inside a task worktree.
+    CRITICAL RULE: Must ONLY be called when the user explicitly requests a commit.
+    """
+    if not worktree_path.exists():
+        raise WorktreeError(f"Worktree does not exist: {worktree_path}")
+    clean_msg = message.replace("\u2014", "-").strip()
+    if not clean_msg:
+        raise WorktreeError("Commit message cannot be empty.")
+
+    status = _run_git(worktree_path, ["status", "--short"])
+    if not status:
+        raise WorktreeError("No uncommitted changes to commit in this branch.")
+
+    _run_git(worktree_path, ["add", "-A"])
+    _run_git(worktree_path, ["commit", "-m", clean_msg])
+    commit_hash = _run_git(worktree_path, ["rev-parse", "--short", "HEAD"])
+    branch = _run_git(worktree_path, ["rev-parse", "--abbrev-ref", "HEAD"])
+    return {
+        "branch": branch,
+        "commit_hash": commit_hash,
+        "message": clean_msg,
+    }

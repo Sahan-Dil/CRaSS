@@ -99,6 +99,20 @@ CREATE TABLE IF NOT EXISTS usage_ledger (
 );
 
 CREATE INDEX IF NOT EXISTS idx_usage_day ON usage_ledger(day_utc);
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL,
+    sender TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'assistant',
+    mode TEXT NOT NULL DEFAULT 'chat',
+    content TEXT NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_project ON chat_messages(project_id, id);
 """
 
 
@@ -554,3 +568,47 @@ class OfficeDB:
                 (project_id, limit),
             ).fetchall()
             return [dict(r) for r in reversed(rows)]
+
+    # ---- Project Chat History ----
+
+    def add_chat_message(
+        self,
+        project_id: int,
+        sender: str,
+        content: str,
+        role: str = "assistant",
+        mode: str = "chat",
+        metadata: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        now = utc_now()
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO chat_messages (project_id, sender, role, mode, content, metadata_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (project_id, sender, role, mode, content, json.dumps(metadata or {}), now),
+            )
+            row = conn.execute("SELECT * FROM chat_messages WHERE id = ?", (cur.lastrowid,)).fetchone()
+            return self._row_to_chat(row)
+
+    @staticmethod
+    def _row_to_chat(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "project_id": row["project_id"],
+            "sender": row["sender"],
+            "role": row["role"],
+            "mode": row["mode"],
+            "content": row["content"],
+            "metadata": json.loads(row["metadata_json"]),
+            "created_at": row["created_at"],
+        }
+
+    def list_chat_messages(self, project_id: int, limit: int = 60) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM chat_messages WHERE project_id = ? ORDER BY id DESC LIMIT ?",
+                (project_id, limit),
+            ).fetchall()
+            return [self._row_to_chat(r) for r in reversed(rows)]

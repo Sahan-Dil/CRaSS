@@ -126,11 +126,13 @@ class AgentEventOut(BaseModel):
 
 
 class RouterSettingsUpdate(BaseModel):
+    enable_claude_code_pro: Optional[bool] = None
     enable_google_one_pro: Optional[bool] = None
     prefer_free_tier: Optional[bool] = None
     max_daily_cloud_cost_usd: Optional[float] = Field(default=None, ge=0.0, le=100.0)
     max_task_cloud_tokens: Optional[int] = Field(default=None, ge=1000, le=5_000_000)
     compress_logs_with_tier1: Optional[bool] = None
+    workspace_root: Optional[str] = None
 
 
 class RouterCompleteRequest(BaseModel):
@@ -161,3 +163,48 @@ class DebugTriageRequest(BaseModel):
     use_llm_diagnosis: bool = True
     create_task: bool = False
     require_private: bool = False
+
+
+# ---- Phase 3: Workspace, Skills, Chat, Pipeline & Explicit Commit Schemas ----
+
+
+class WorkspaceSelectRequest(BaseModel):
+    workspace_root: str = Field(..., min_length=2)
+
+
+class WorkspaceProjectCreateRequest(BaseModel):
+    name: str = Field(..., min_length=2, max_length=80)
+    stack: Literal["nextjs-react", "node-nest-express", "react-native", "python-ml", "generic"] = "nextjs-react"
+    init_git: bool = True
+
+
+class SkillAppendRequest(BaseModel):
+    title: str = Field(..., min_length=2, max_length=120)
+    lesson: str = Field(..., min_length=4, max_length=1000)
+    project_name: str = "general"
+    stack: str = "generic"
+    skill_file: str = "learned-patterns"
+
+
+class ProjectChatRequest(BaseModel):
+    message: str = Field(..., min_length=1)
+    mode: Literal["chat", "debug", "assign_task"] = "chat"
+    raw_logs: str = ""
+    require_private: bool = False
+
+
+class TaskRunRequest(BaseModel):
+    require_private: bool = False
+    run_gates: bool = True
+
+
+class TaskApproveRequest(BaseModel):
+    short_summary: Optional[str] = None
+    dependencies: list[str] = Field(default_factory=list)
+    migrations: list[dict[str, str]] = Field(default_factory=list)
+    permissions: list[dict[str, str]] = Field(default_factory=list)
+    learned_lesson: Optional[str] = None
+
+
+class TaskCommitRequest(BaseModel):
+    message: str = Field(..., min_length=3, max_length=200)

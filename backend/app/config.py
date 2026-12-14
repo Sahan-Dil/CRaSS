@@ -19,10 +19,18 @@ class Settings(BaseSettings):
     projects_root: str = "D:/Projects"
     database_path: str = str(REPO_ROOT / "data" / "office.db")
     templates_dir: str = str(REPO_ROOT / "templates")
+    skills_dir: str = str(REPO_ROOT / "skills")
 
-    # Live runtime toggles (initial defaults; overridden by SQLite office_settings if changed via API/UI)
+    # Live runtime toggles (initial defaults; overridden by SQLite office_settings)
+    enable_claude_code_pro: bool = False
     enable_google_one_pro: bool = True
     prefer_free_tier: bool = True
+
+    # Claude Code Pro CLI & optional Anthropic API
+    claude_code_cli: str = "claude"
+    claude_code_max_turns: int = 3
+    anthropic_api_key: str = ""
+    anthropic_model: str = "claude-sonnet-4-5"
 
     # Free permanent API pool
     nvidia_nim_api_key: str = ""
@@ -66,6 +74,12 @@ class Settings(BaseSettings):
 
     def resolved_templates_dir(self) -> Path:
         p = Path(self.templates_dir)
+        if not p.is_absolute():
+            p = (REPO_ROOT / p).resolve()
+        return p
+
+    def resolved_skills_dir(self) -> Path:
+        p = Path(self.skills_dir)
         if not p.is_absolute():
             p = (REPO_ROOT / p).resolve()
         return p

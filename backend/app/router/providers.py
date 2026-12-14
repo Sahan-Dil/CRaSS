@@ -1,4 +1,7 @@
+import asyncio
 import importlib.util
+import json
+import shutil
 import time
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -26,7 +29,7 @@ class NoAvailableProviderError(RouterError):
 class ProviderSpec:
     id: str
     display_name: str
-    kind: str  # openai_compat | gemini_native | antigravity_sdk | ollama_local
+    kind: str  # openai_compat | gemini_native | antigravity_sdk | claude_code_cli | anthropic_api | ollama_local
     tier: str  # free | local | cheap_paid | flagship
     is_private: bool  # False for public free tiers that may log prompts
     base_url: str
@@ -45,6 +48,8 @@ class ProviderSpec:
                 return importlib.util.find_spec("google.antigravity") is not None
             except ModuleNotFoundError:
                 return False
+        if self.kind == "claude_code_cli":
+            return shutil.which(self.base_url) is not None
         if self.kind == "ollama_local":
             return bool(self.base_url)
         return bool(self.api_key)
@@ -53,10 +58,10 @@ class ProviderSpec:
 class MultiProviderRouter:
     """
     Unified, credit-safe multi-provider router with:
-    - Live runtime Google One Pro / Antigravity toggle (falls back cleanly when off/unsubscribed)
-    - Automatic failover across FREE (NVIDIA NIM, Gemini AI Studio, Groq, OpenRouter :free)
-      and ULTRA-CHEAP PAID (DeepSeek, OpenRouter, OpenAI) + optional local Ollama
-    - Daily USD cost caps & per-task cloud token ceilings persisted in SQLite
+    - Independent live toggles for Claude Code Pro AND Google One Pro (Antigravity)
+    - Seamless fallback to FREE (NVIDIA NIM, Gemini AI Studio, Groq, OpenRouter :free)
+      and ULTRA-CHEAP PAID (DeepSeek, OpenRouter, OpenAI, Anthropic API) + optional Ollama
+    - Daily USD cost caps and per-task cloud token ceilings persisted in SQLite
     """
 
     def __init__(self, db: OfficeDB, cfg: Settings):
@@ -68,6 +73,9 @@ class MultiProviderRouter:
     def get_runtime_settings(self) -> dict[str, Any]:
         stored = self.db.get_all_settings()
         return {
+            "enable_claude_code_pro": bool(
+                stored.get("enable_claude_code_pro", self.cfg.enable_claude_code_pro)
+            ),
             "enable_google_one_pro": bool(
                 stored.get("enable_google_one_pro", self.cfg.enable_google_one_pro)
             ),
@@ -83,6 +91,9 @@ class MultiProviderRouter:
             "compress_logs_with_tier1": bool(
                 stored.get("compress_logs_with_tier1", self.cfg.compress_logs_with_tier1)
             ),
+            "workspace_root": str(
+                stored.get("workspace_root", self.cfg.projects_root)
+            ),
         }
 
     def update_runtime_settings(self, updates: dict[str, Any]) -> dict[str, Any]:
@@ -96,6 +107,18 @@ class MultiProviderRouter:
     def catalog(self) -> dict[str, ProviderSpec]:
         c = self.cfg
         return {
+            "claude_code_pro": ProviderSpec(
+                id="claude_code_pro",
+                display_name="Claude Code Pro (CLI Subscription)",
+                kind="claude_code_cli",
+                tier="flagship",
+                is_private=True,
+                base_url=c.claude_code_cli,
+                model="claude-code-pro",
+                api_key="",
+                input_cost_per_1m=0.0,
+                output_cost_per_1m=0.0,
+            ),
             "antigravity_pro": ProviderSpec(
                 id="antigravity_pro",
                 display_name="Antigravity (Google One Pro)",
@@ -105,8 +128,20 @@ class MultiProviderRouter:
                 base_url="antigravity://local-sdk",
                 model="gemini-pro-antigravity",
                 api_key="",
-                input_cost_per_1m=0.0,  # Covered by subscription when enabled
+                input_cost_per_1m=0.0,
                 output_cost_per_1m=0.0,
+            ),
+            "anthropic_api": ProviderSpec(
+                id="anthropic_api",
+                display_name="Anthropic Claude API",
+                kind="anthropic_api",
+                tier="flagship",
+                is_private=True,
+                base_url="https://api.anthropic.com/v1/messages",
+                model=c.anthropic_model,
+                api_key=c.anthropic_api_key,
+                input_cost_per_1m=3.00,
+                output_cost_per_1m=15.00,
             ),
             "nvidia_nim": ProviderSpec(
                 id="nvidia_nim",
@@ -225,23 +260,34 @@ class MultiProviderRouter:
         role: AgentRole | str,
         require_private: bool = False,
     ) -> list[ProviderSpec]:
-        """Returns the ordered failover chain for a role honoring live toggles."""
+        """Returns the ordered failover chain for a role honoring live Pro toggles."""
         role_val = role.value if isinstance(role, AgentRole) else str(role)
         rt = self.get_runtime_settings()
         cat = self.catalog()
 
         if role_val in ("tech_lead", "sse", "debugger"):
-            order = []
+            order: list[str] = []
+            if rt["enable_claude_code_pro"]:
+                order.append("claude_code_pro")
             if rt["enable_google_one_pro"]:
                 order.append("antigravity_pro")
             if rt["prefer_free_tier"] and not require_private:
                 order.extend(["nvidia_nim", "gemini_free", "openrouter_free"])
-            order.extend(["deepseek_pro", "openrouter_paid", "openai_pro", "deepseek_fast", "ollama_local"])
+            order.extend([
+                "deepseek_pro",
+                "openrouter_paid",
+                "anthropic_api",
+                "openai_pro",
+                "deepseek_fast",
+                "ollama_local",
+            ])
         elif role_val in ("se", "qa"):
             order = []
             if rt["prefer_free_tier"] and not require_private:
                 order.extend(["nvidia_nim", "openrouter_free", "gemini_free", "groq_free"])
             order.extend(["deepseek_fast", "openai_fast", "openrouter_paid"])
+            if rt["enable_claude_code_pro"]:
+                order.append("claude_code_pro")
             if rt["enable_google_one_pro"]:
                 order.append("antigravity_pro")
             order.append("ollama_local")
@@ -251,7 +297,6 @@ class MultiProviderRouter:
                 order.extend(["groq_free", "gemini_free", "openrouter_free", "nvidia_nim"])
             order.extend(["ollama_local", "deepseek_fast", "openai_fast"])
 
-        # Deduplicate while preserving priority & privacy filter
         seen: set[str] = set()
         chain: list[ProviderSpec] = []
         for pid in order:
@@ -271,6 +316,8 @@ class MultiProviderRouter:
         providers = []
         for pid, spec in cat.items():
             enabled = True
+            if pid == "claude_code_pro" and not rt["enable_claude_code_pro"]:
+                enabled = False
             if pid == "antigravity_pro" and not rt["enable_google_one_pro"]:
                 enabled = False
             providers.append(
@@ -313,11 +360,92 @@ class MultiProviderRouter:
         temperature: float,
         max_tokens: int,
     ) -> dict[str, Any]:
+        if spec.kind == "claude_code_cli":
+            return await self._call_claude_code_cli(spec, system_prompt, prompt)
         if spec.kind == "antigravity_sdk":
             return await self._call_antigravity(spec, system_prompt, prompt)
+        if spec.kind == "anthropic_api":
+            return await self._call_anthropic_api(spec, system_prompt, prompt, temperature, max_tokens)
         if spec.kind == "gemini_native":
             return await self._call_gemini_native(spec, system_prompt, prompt, temperature, max_tokens)
         return await self._call_openai_compat(spec, system_prompt, prompt, temperature, max_tokens)
+
+    async def _call_claude_code_cli(
+        self, spec: ProviderSpec, system_prompt: str, prompt: str
+    ) -> dict[str, Any]:
+        """Headless Claude Code Pro CLI adapter (`claude -p ... --output-format json`)."""
+        cli = shutil.which(spec.base_url)
+        if not cli:
+            raise RouterError("Claude Code CLI ('claude') not found on PATH.")
+        combined = f"System Instructions:\n{system_prompt}\n\nRequest:\n{prompt}"
+        proc = await asyncio.create_subprocess_exec(
+            cli,
+            "-p",
+            combined,
+            "--output-format",
+            "json",
+            "--permission-mode",
+            "dontAsk",
+            "--max-turns",
+            str(self.cfg.claude_code_max_turns),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=90.0)
+        stdout = stdout_b.decode("utf-8", errors="replace").strip()
+        stderr = stderr_b.decode("utf-8", errors="replace").strip()
+        if proc.returncode != 0:
+            raise RouterError(f"claude CLI failed (code {proc.returncode}): {stderr or stdout[:240]}")
+
+        text = stdout
+        try:
+            parsed = json.loads(stdout)
+            if isinstance(parsed, dict):
+                if parsed.get("is_error"):
+                    raise RouterError(f"claude CLI error: {parsed.get('result', 'unknown')}")
+                text = str(parsed.get("result") or stdout).strip()
+        except json.JSONDecodeError:
+            pass
+
+        return {
+            "content": text,
+            "prompt_tokens": max(1, len(combined) // 4),
+            "completion_tokens": max(1, len(text) // 4),
+        }
+
+    async def _call_anthropic_api(
+        self,
+        spec: ProviderSpec,
+        system_prompt: str,
+        prompt: str,
+        temperature: float,
+        max_tokens: int,
+    ) -> dict[str, Any]:
+        headers = {
+            "x-api-key": spec.api_key,
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+        }
+        body = {
+            "model": spec.model,
+            "system": system_prompt,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            resp = await client.post(spec.base_url, headers=headers, json=body)
+            if resp.status_code >= 400:
+                raise RouterError(f"HTTP {resp.status_code}: {resp.text[:300]}")
+            data = resp.json()
+        blocks = data.get("content") or []
+        text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
+        usage = data.get("usage") or {}
+        return {
+            "content": text,
+            "prompt_tokens": int(usage.get("input_tokens") or max(1, len(prompt) // 4)),
+            "completion_tokens": int(usage.get("output_tokens") or max(1, len(text) // 4)),
+        }
 
     async def _call_antigravity(
         self, spec: ProviderSpec, system_prompt: str, prompt: str
@@ -495,5 +623,5 @@ class MultiProviderRouter:
                 f"Cloud budget/token cap reached and no free/local fallback succeeded. Attempts: {attempts}"
             )
         raise NoAvailableProviderError(
-            f"No provider succeeded for role '{role_val}'. Configure at least one free/paid key in .env. Attempts: {attempts}"
+            f"No provider succeeded for role '{role_val}'. Enable a Pro toggle or add a free/paid API key in .env. Attempts: {attempts}"
         )

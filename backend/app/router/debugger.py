@@ -28,7 +28,7 @@ def _safe_git_output(repo_path: Path, args: list[str]) -> str:
 
 
 def _read_env_keys(env_file: Path) -> set[str]:
-    """Reads ONLY variable names from .env / .env.example — never reads or exposes secret values."""
+    """Reads ONLY variable names from .env / .env.example - never reads or exposes secret values."""
     keys: set[str] = set()
     if not env_file.exists() or not env_file.is_file():
         return keys
@@ -92,7 +92,7 @@ def inspect_repo_health(project_path: Path) -> dict[str, Any]:
                         "area": "db_sync",
                         "detail": (
                             f"prisma/schema.prisma was modified AFTER the latest migration "
-                            f"({mig_dirs[-1].name}) — possible ungenerated/unapplied DB migration drift."
+                            f"({mig_dirs[-1].name}) - possible ungenerated/unapplied DB migration drift."
                         ),
                     }
                 )
@@ -257,7 +257,7 @@ async def triage_incident(
                     "Given a live symptom, repo/DB drift findings, and compressed logs, respond concisely with:\n"
                     "1. Likely Root Cause\n"
                     "2. Verification Commands (safe read-only checks first)\n"
-                    "3. Safe Fix Plan (code and/or DB sync steps — never destructive without backup)\n"
+                    "3. Safe Fix Plan (code and/or DB sync steps - never destructive without backup)\n"
                     "4. Regression Test to Add"
                 ),
                 prompt="\n\n".join(evidence_lines),
