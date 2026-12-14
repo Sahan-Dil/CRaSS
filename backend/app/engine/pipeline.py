@@ -10,7 +10,18 @@ from app.engine.gates import run_multi_repo_quality_gates
 from app.engine.handbook import update_project_handbook
 from app.engine.indexer import load_workspace_knowledge
 from app.engine.skills import append_learned_skill, load_context_skills
-from app.engine.tools import SKIP_DIRS, tool_read_file
+from app.engine.tools import (
+    SKIP_DIRS,
+    discover_repo_db_urls,
+    tool_edit_file,
+    tool_list_files,
+    tool_read_file,
+    tool_read_logs,
+    tool_run_command,
+    tool_run_readonly_sql,
+    tool_search_code,
+    tool_write_file,
+)
 from app.engine.worktree import create_task_worktree, get_worktree_diff, is_git_repo
 from app.router.providers import MultiProviderRouter
 
@@ -18,6 +29,30 @@ EventEmitter = Callable[[dict[str, Any]], Awaitable[None]]
 
 JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\}|\[.*?\])\s*```", re.DOTALL)
 PATH_MENTION_RE = re.compile(r"([A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)+/?)")
+
+SE_AGENT_TOOL_PROMPT = """You are a Senior Software Engineer executing REAL work inside a live codebase.
+Do NOT write dummy placeholders, fake endpoints, or stub code. Inspect real files, check real DB rows if needed, make real edits/scripts/tests, and RUN them to verify they actually work!
+
+STRICT RULES:
+1. Never use the em-dash character anywhere; use a plain hyphen (-).
+2. Never run git commit, git push, or destructive commands. All changes stay uncommitted for owner review in VS Code.
+3. Always verify real routes, DTOs, imports, and types from the actual codebase before writing code.
+4. After writing/editing code or scripts, call `run_command` to actually run tests or dry-run the script and verify exit_code == 0!
+5. Respond ONLY with a single valid JSON object in ONE of these formats:
+
+Tool call formats:
+{"tool": "list_files", "args": {"subpath": ""}}
+{"tool": "search_code", "args": {"query": "centerForming", "subpath": ""}}
+{"tool": "read_file", "args": {"path": "fused-backend/src/modules/centerforming/router.ts", "start_line": 1, "end_line": 150}}
+{"tool": "read_logs", "args": {"path": "", "tail_lines": 120}}
+{"tool": "run_readonly_sql", "args": {"query": "SELECT id, name FROM m_group LIMIT 5", "repo": ""}}
+{"tool": "write_file", "args": {"path": "relative/path.ts", "content": "complete file content"}}
+{"tool": "edit_file", "args": {"path": "relative/path.ts", "target_text": "exact existing snippet", "replacement_text": "exact replacement"}}
+{"tool": "run_command", "args": {"command": "npx jest tests/my.test.ts --runInBand", "cwd_subpath": "fused-backend"}}
+
+Finish format (ONLY after files are written and verified):
+{"finish": {"short_summary": "1 line summary of real work completed", "dependencies": [], "migrations": [], "permissions": []}}
+"""
 
 
 def _extract_json(text: str) -> Any:
@@ -58,8 +93,7 @@ def _collect_real_source_context(
 ) -> tuple[str, list[str]]:
     """
     Deterministically reads REAL source files referenced by the task prompt (and target child repo
-    configs/auth/AGENTS.md/style examples) BEFORE SSE plans or SE writes code.
-    Prevents agents from ever inventing fake routes, DTO fields, or imports.
+    configs/auth/AGENTS.md) BEFORE SSE plans or SE writes code.
     """
     root = worktree_path.resolve()
     files_to_read: list[Path] = []
@@ -75,7 +109,6 @@ def _collect_real_source_context(
         ):
             files_to_read.append(fp)
 
-    # 1. Inspect every file or folder path explicitly mentioned in the task prompt
     for raw_match in PATH_MENTION_RE.findall(task_text):
         cleaned = raw_match.strip().rstrip(".,:;)")
         cand = (root / cleaned).resolve()
@@ -88,7 +121,6 @@ def _collect_real_source_context(
         if cand.is_file():
             _add_file(cand)
         elif cand.is_dir():
-            # Read key source files inside the mentioned directory (router, handlers, DTOs, services)
             for child in sorted(cand.iterdir(), key=lambda p: p.name.lower()):
                 if child.is_file() and child.suffix.lower() in (".ts", ".tsx", ".js", ".jsx", ".py", ".prisma"):
                     _add_file(child)
@@ -97,20 +129,17 @@ def _collect_real_source_context(
                         if sub.is_file():
                             _add_file(sub)
 
-    # 2. For each touched child repo (or root itself), read AGENTS.md, package.json, tsconfig, auth, and 1 test style ref
     target_repos = sorted(detected_child_repos) if detected_child_repos else [root]
     for repo in target_repos[:2]:
         for cfg_name in ("AGENTS.md", "package.json", "tsconfig.json", ".eslintrc.js", ".eslintrc.json", "jest.config.cjs"):
             _add_file(repo / cfg_name)
 
-        # Find auth router/service if auth/login is mentioned in the task
         if any(k in task_text.lower() for k in ("auth", "login", "token", "bearer", "credential")):
             for auth_dir in (repo / "src" / "modules" / "auth", repo / "src" / "auth"):
                 if auth_dir.exists() and auth_dir.is_dir():
                     for f in sorted(auth_dir.glob("*.ts"))[:3]:
                         _add_file(f)
 
-        # Find main app router/index so agent sees real API mount prefixes (e.g. /v2/centerforming)
         for entry in (
             repo / "src" / "app.ts",
             repo / "src" / "routes.ts",
@@ -120,7 +149,6 @@ def _collect_real_source_context(
         ):
             _add_file(entry)
 
-    # 3. Assemble compact numbered excerpts up to max_total_chars
     blocks: list[str] = []
     read_rel_paths: list[str] = []
     used_chars = 0
@@ -144,23 +172,15 @@ def _collect_real_source_context(
 
 
 def _apply_file_edits(worktree_path: Path, files: list[dict[str, Any]]) -> list[str]:
-    """
-    Safely writes generated files inside the task worktree ONLY.
-    Enforces: no path traversal, no em-dash characters, and NEVER commits.
-    """
-    root_resolved = worktree_path.resolve()
+    """Safely writes generated files inside the task worktree ONLY (never commits)."""
     written: list[str] = []
     for item in files:
         rel = str(item.get("path", "")).strip().lstrip("/\\")
         if not rel or ".." in Path(rel).parts:
             continue
-        target = (root_resolved / rel).resolve()
-        if not str(target).startswith(str(root_resolved)):
-            continue
-        content = str(item.get("content", "")).replace("\u2014", "-")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
-        written.append(rel.replace("\\", "/"))
+        res = tool_write_file(worktree_path, rel, str(item.get("content", "")))
+        if res.get("written"):
+            written.append(res["path"])
     return written
 
 
@@ -198,6 +218,144 @@ async def _emit(
     return event
 
 
+async def _run_agentic_se_attempt(
+    db: OfficeDB,
+    router: MultiProviderRouter,
+    worktree_path: Path,
+    project_id: int,
+    task_id: int,
+    builder_role: AgentRole,
+    base_prompt: str,
+    written_files: list[str],
+    execution_trace: list[dict[str, Any]],
+    require_private: bool,
+    emit_cb: Optional[EventEmitter],
+    max_tool_steps: int = 10,
+) -> dict[str, Any]:
+    """
+    Real multi-step tool-driven SE/Debugger execution loop:
+    can inspect files, read logs, run read-only SQL, surgically edit/write code,
+    and run tests/scripts before calling `finish`.
+    Also cleanly accepts direct `{"files": [...]}` responses for compatibility.
+    """
+    scratchpad: list[str] = []
+    metadata: dict[str, Any] = {}
+
+    for step in range(1, max_tool_steps + 1):
+        step_prompt = base_prompt
+        if scratchpad:
+            step_prompt += "\n\nTool Execution History:\n" + "\n\n".join(scratchpad[-8:])
+            if step == max_tool_steps:
+                step_prompt += (
+                    "\n\nFinal step reached. Return ONLY "
+                    '{"finish": {"short_summary": "...", "dependencies": [], "migrations": [], "permissions": []}}.'
+                )
+
+        resp = await router.complete(
+            role=builder_role,
+            system_prompt=SE_AGENT_TOOL_PROMPT,
+            prompt=step_prompt,
+            temperature=0.05,
+            max_tokens=8192,
+            project_id=project_id,
+            task_id=task_id,
+            require_private=require_private,
+        )
+        parsed = _extract_json(resp["content"])
+        if not isinstance(parsed, dict):
+            return {"ok": bool(written_files), "metadata": metadata, "error": "Non-JSON response from SE"}
+
+        # Legacy / batch file-list shortcut support
+        if isinstance(parsed.get("files"), list) and parsed["files"]:
+            newly = _apply_file_edits(worktree_path, parsed["files"])
+            for f in newly:
+                if f not in written_files:
+                    written_files.append(f)
+            metadata = {
+                "short_summary": parsed.get("short_summary", ""),
+                "dependencies": parsed.get("dependencies", []),
+                "migrations": parsed.get("migrations", []),
+                "permissions": parsed.get("permissions", []),
+            }
+            execution_trace.append({"step": step, "tool": "batch_write_files", "files": newly})
+            return {"ok": True, "metadata": metadata}
+
+        if isinstance(parsed.get("finish"), dict):
+            fin = parsed["finish"]
+            metadata = {
+                "short_summary": fin.get("short_summary", ""),
+                "dependencies": fin.get("dependencies", []),
+                "migrations": fin.get("migrations", []),
+                "permissions": fin.get("permissions", []),
+            }
+            return {"ok": bool(written_files), "metadata": metadata}
+
+        tool_name = str(parsed.get("tool") or "").strip()
+        args = parsed.get("args") if isinstance(parsed.get("args"), dict) else {}
+
+        if tool_name == "list_files":
+            sub = str(args.get("subpath") or "")
+            await _emit(db, emit_cb, builder_role.value, "listing_files", f"Listing {sub or '.'}", project_id, task_id, model_tier="tool")
+            out = tool_list_files(worktree_path, subpath=sub)
+        elif tool_name == "search_code":
+            q = str(args.get("query") or "")
+            sub = str(args.get("subpath") or "")
+            await _emit(db, emit_cb, builder_role.value, "searching_code", f"Searching '{q}'", project_id, task_id, model_tier="tool")
+            out = tool_search_code(worktree_path, query=q, subpath=sub)
+        elif tool_name == "read_file":
+            p = str(args.get("path") or "")
+            s = int(args.get("start_line") or 1)
+            e = int(args.get("end_line") or 150)
+            await _emit(db, emit_cb, builder_role.value, "reading_file", f"Reading {p} (L{s}-L{e})", project_id, task_id, file_path=p, model_tier="tool")
+            out = tool_read_file(worktree_path, path=p, start_line=s, end_line=e)
+        elif tool_name == "read_logs":
+            lp = str(args.get("path") or "")
+            tl = int(args.get("tail_lines") or 120)
+            await _emit(db, emit_cb, "debugger", "reading_logs", f"Reading logs: {lp or 'scan'}", project_id, task_id, file_path=lp or None, model_tier="tool")
+            out = tool_read_logs(worktree_path, path=lp, tail_lines=tl)
+        elif tool_name == "run_readonly_sql":
+            sql = str(args.get("query") or "")
+            repo_arg = str(args.get("repo") or "")
+            await _emit(db, emit_cb, "debugger", "querying_db", f"Read-only SQL ({repo_arg or 'auto'}): {sql[:80]}", project_id, task_id, model_tier="tool")
+            out = tool_run_readonly_sql(worktree_path, query=sql, repo=repo_arg)
+        elif tool_name == "write_file":
+            p = str(args.get("path") or "")
+            c = str(args.get("content") or "")
+            await _emit(db, emit_cb, builder_role.value, "writing_file", f"Writing {p}", project_id, task_id, file_path=p, model_tier="tool")
+            out = tool_write_file(worktree_path, path=p, content=c)
+            if out.get("written") and out["path"] not in written_files:
+                written_files.append(out["path"])
+        elif tool_name == "edit_file":
+            p = str(args.get("path") or "")
+            t = str(args.get("target_text") or "")
+            r = str(args.get("replacement_text") or "")
+            await _emit(db, emit_cb, builder_role.value, "editing_file", f"Editing {p}", project_id, task_id, file_path=p, model_tier="tool")
+            out = tool_edit_file(worktree_path, path=p, target_text=t, replacement_text=r)
+            if out.get("edited") and out["path"] not in written_files:
+                written_files.append(out["path"])
+        elif tool_name == "run_command":
+            cmd = str(args.get("command") or "")
+            cwd_sub = str(args.get("cwd_subpath") or "")
+            await _emit(db, emit_cb, "qa", "running_command", f"Running in {cwd_sub or '.'}: {cmd[:85]}", project_id, task_id, model_tier="tool")
+            out = tool_run_command(worktree_path, command=cmd, cwd_subpath=cwd_sub)
+        else:
+            return {"ok": bool(written_files), "metadata": metadata}
+
+        compact = json.dumps(out, ensure_ascii=False)[:3600]
+        execution_trace.append(
+            {
+                "step": len(execution_trace) + 1,
+                "tool": tool_name,
+                "args": {k: (v[:120] + "..." if isinstance(v, str) and len(v) > 120 else v) for k, v in args.items()},
+                "passed": out.get("passed") if "passed" in out else ("error" not in out),
+                "summary": compact[:260],
+            }
+        )
+        scratchpad.append(f"[SE Tool Step {step}: {tool_name}]\n{compact}")
+
+    return {"ok": bool(written_files), "metadata": metadata}
+
+
 async def run_task_pipeline(
     db: OfficeDB,
     router: MultiProviderRouter,
@@ -208,14 +366,14 @@ async def run_task_pipeline(
     emit_cb: Optional[EventEmitter] = None,
 ) -> dict[str, Any]:
     """
-    Executes the full CRaSS multi-agent pipeline for a task:
-    0. Reads REAL target codebase files, configs, auth, and recent chat findings first
-    1. SSE plans exact file edits & real contracts (no invented endpoints/DTOs)
-    2. SE (or Debugger) writes real code & tests (NO auto-commit)
-    3. Real child-repo Quality Gates run TypeScript / ESLint / Jest / Pytest with retry loop
-    4. QA verifies real diff + gate results against acceptance criteria
-    5. Tech Lead reviews patterns and updates shared CRaSS skills
-    6. Stops at `human_review` (or `blocked` if gates failed) uncommitted for VS Code review!
+    Executes the full CRaSS real multi-agent engineering pipeline:
+    0. Reads real target source files, repo configs, recent chat & any owner Tech Lead feedback
+    1. SSE plans (or Tech Lead creates a targeted Rework Plan when owner feedback exists)
+    2. SE / Debugger executes a real multi-step tool loop (read, SQL, logs, edit/write, run scripts/tests)
+    3. Deterministic multi-repo Quality Gates run real tsc / eslint / jest / pytest with retry loop
+    4. QA verifies real diff + gate results
+    5. Tech Lead reviews and records reusable skills into CRaSS/skills/learned-patterns.md
+    6. Stops uncommitted at `human_review` (or `blocked` if gates failed) for VS Code inspection!
     """
     task = db.get_task(task_id)
     if not task:
@@ -229,6 +387,7 @@ async def run_task_pipeline(
     skills_context = load_context_skills(skills_dir, project["primary_stack"])
     workspace_knowledge = load_workspace_knowledge(project_path, cfg.resolved_knowledge_dir())
     saved_notes = project.get("context_notes") or ""
+    detected_db_repos = list(discover_repo_db_urls(project_path).keys())
 
     recent_chat = db.list_chat_messages(project_id=project["id"], limit=6)
     recent_chat_context = "\n\n".join(
@@ -236,6 +395,15 @@ async def run_task_pipeline(
         for m in recent_chat
         if m["sender"] == "assistant"
     )[-4000:]
+
+    # Collect any owner feedback directed to Tech Lead for this task (Real Rework Loop!)
+    all_lead_msgs = db.list_lead_messages(project["id"], limit=30)
+    task_feedback_msgs = [
+        m for m in all_lead_msgs if m.get("task_id") == task_id and m.get("sender") == "human"
+    ]
+    owner_feedback_block = "\n".join(
+        f"- [{m['created_at']}] Owner feedback: {m['content']}" for m in task_feedback_msgs[-5:]
+    )
 
     agents_md = ""
     if (project_path / "AGENTS.md").exists():
@@ -245,7 +413,6 @@ async def run_task_pipeline(
     if hb_file.exists():
         handbook_md = hb_file.read_text(encoding="utf-8", errors="replace")[:2500]
 
-    # Single-repo roots get an isolated Git branch worktree; multi-repo roots bind workspace root
     worktree_path = Path(task["worktree_path"]) if task["worktree_path"] else project_path
     if not task["worktree_path"]:
         if is_git_repo(project_path):
@@ -263,41 +430,51 @@ async def run_task_pipeline(
 
     repo_files = _list_repo_tree(worktree_path)
     checkpoint: dict[str, Any] = dict(task.get("last_checkpoint") or {})
+    written_files: list[str] = list((checkpoint.get("se_metadata") or {}).get("written_files") or [])
+    execution_trace: list[dict[str, Any]] = []
 
     # ---- Stage 0.5: Real Source Code Research ----
     await _emit(
         db, emit_cb, "sse", "reading_codebase",
-        f"SSE reading real target files & repo configs for task #{task_id}",
+        f"Reading real target source files & repo configs for task #{task_id}",
         project["id"], task_id, model_tier="tool",
     )
     real_source_context, read_files = _collect_real_source_context(
-        worktree_path, f"{task['title']}\n{task['description']}\n{task['acceptance_criteria']}"
+        worktree_path,
+        f"{task['title']}\n{task['description']}\n{task['acceptance_criteria']}\n{owner_feedback_block}",
     )
     checkpoint["researched_files"] = read_files
 
-    # ---- Stage 1: SSE Planning ----
-    db.update_task(task_id, status=TaskStatus.PLANNING, assigned_role=AgentRole.SSE)
+    # ---- Stage 1: SSE Planning (or Tech Lead Rework Planning if Owner Feedback Exists) ----
+    is_rework = bool(owner_feedback_block)
+    planner_role = AgentRole.TECH_LEAD if is_rework else AgentRole.SSE
+    db.update_task(task_id, status=TaskStatus.PLANNING, assigned_role=planner_role)
     await _emit(
-        db, emit_cb, "sse", "planning",
-        f"SSE planning task #{task_id} using {len(read_files)} verified source file(s)",
+        db, emit_cb, planner_role.value, "planning",
+        (
+            f"Tech Lead triaging owner feedback & related impacts for task #{task_id}"
+            if is_rework
+            else f"SSE planning task #{task_id} using {len(read_files)} verified source file(s)"
+        ),
         project["id"], task_id,
     )
     plan_resp = await router.complete(
-        role=AgentRole.SSE,
+        role=planner_role,
         system_prompt=(
-            "You are a Principal Senior Software Engineer (SSE). You MUST base every route path, "
-            "DTO field name, import, auth flow, and test command strictly on the REAL SOURCE FILES provided below. "
-            "NEVER invent placeholder routes or fake payload fields. Never use em-dash characters. "
-            "Return concise JSON with keys: summary, files_to_modify (exact relative paths from workspace root), "
-            "test_files, verified_endpoints (list of exact method + path + payload fields from the real code), "
+            "You are a Principal Senior Software Engineer (SSE) / Tech Lead. Base every route path, "
+            "DTO field name, DB query, import, auth flow, and test strictly on the REAL SOURCE FILES below. "
+            "NEVER invent fake routes or dummy data. Never use em-dash characters. "
+            "Return concise JSON with keys: summary, files_to_modify, test_files, verified_endpoints, "
             "migrations, permissions, steps."
         ),
         prompt=(
             f"Project: {project['name']} ({project['primary_stack']})\n"
             f"Task #{task_id} [{task['task_type']}]: {task['title']}\n"
             f"Description:\n{task['description']}\n"
-            f"Acceptance Criteria:\n{task['acceptance_criteria']}\n\n"
-            f"REAL SOURCE FILES READ FROM WORKSPACE ({len(read_files)} files):\n{real_source_context}\n\n"
+            f"Acceptance Criteria:\n{task['acceptance_criteria']}\n"
+            f"Repos with Auto-Detected Local DB Config: {detected_db_repos or 'None'}\n"
+            + (f"\nOWNER FEEDBACK REQUIRING FIXES (HIGHEST PRIORITY):\n{owner_feedback_block}\n" if owner_feedback_block else "")
+            + f"\nREAL SOURCE FILES READ FROM WORKSPACE ({len(read_files)} files):\n{real_source_context}\n\n"
             f"Recent Verified Chat Research:\n{recent_chat_context}\n\n"
             f"Workspace Indexed Knowledge:\n{workspace_knowledge}\n\n"
             f"Saved Project Context Notes:\n{saved_notes}\n\n"
@@ -316,13 +493,12 @@ async def run_task_pipeline(
     checkpoint["plan"] = plan_data
     db.update_task(task_id, last_checkpoint=checkpoint)
 
-    # ---- Stage 2 & 3: SE / Debugger Coding + Real Child-Repo Quality Gates ----
+    # ---- Stage 2 & 3: Real Agentic SE/Debugger Tool Loop + Deterministic Quality Gates ----
     builder_role = (
         AgentRole.DEBUGGER
         if task["task_type"] in ("incident_debug", "db_sync")
         else AgentRole.SE
     )
-    written_files: list[str] = []
     gate_report: dict[str, Any] = {"passed": True, "results": [], "failed_summary": ""}
     max_retries = max(1, cfg.max_gate_retries)
     gate_error_feedback = ""
@@ -336,7 +512,7 @@ async def run_task_pipeline(
         )
         await _emit(
             db, emit_cb, builder_role.value, "coding",
-            f"{builder_role.value.upper()} implementing attempt {attempt}/{max_retries}",
+            f"{builder_role.value.upper()} executing real code/test loop (attempt {attempt}/{max_retries})",
             project["id"], task_id,
         )
 
@@ -344,54 +520,46 @@ async def run_task_pipeline(
         if gate_error_feedback:
             current_code = _read_current_written_files(worktree_path, written_files)
             retry_block = (
-                f"\n\nYOUR PREVIOUS ATTEMPT FAILED REAL QUALITY GATES! FIX EVERY ERROR BELOW:\n"
+                f"\n\nPREVIOUS QUALITY GATES FAILED - FIX EVERY ERROR BELOW:\n"
                 f"{gate_error_feedback}\n\nCURRENT WRITTEN FILES:\n{current_code}"
             )
 
-        code_resp = await router.complete(
-            role=builder_role,
-            system_prompt=(
-                "You are a Senior Software Engineer writing production-ready code. "
-                "STRICT RULES:\n"
-                "1. Use ONLY the EXACT endpoint paths, HTTP methods, request/response field names, "
-                "auth flow, installed packages (check package.json), and TypeScript/ESLint rules from the REAL SOURCE FILES below.\n"
-                "2. Write complete, well-typed code with proper TypeScript types (no implicit any or Record indexing errors) "
-                "and real passing unit tests that match the repo's Jest/Vitest/Pytest configuration.\n"
-                "3. Never use em-dash characters anywhere.\n"
-                "4. Respond ONLY with a single JSON object:\n"
-                '{"files": [{"path": "relative/path.ts", "content": "complete file content"}], '
-                '"short_summary": "1 line summary", "dependencies": [], "migrations": [], "permissions": []}'
-            ),
-            prompt=(
-                f"Task: {task['title']}\nFull Requirements:\n{task['description']}\n\n"
-                f"SSE Plan:\n{json.dumps(plan_data, indent=2)}\n\n"
-                f"REAL SOURCE FILES FROM CODEBASE:\n{real_source_context}\n\n"
-                f"Recent Verified Chat Research:\n{recent_chat_context}\n\n"
-                f"Shared Skills:\n{skills_context}"
-                + retry_block
-            ),
-            temperature=0.05,
-            max_tokens=8192,
+        se_prompt = (
+            f"Task: {task['title']}\nFull Requirements:\n{task['description']}\n"
+            f"Repos with Local DB Config: {detected_db_repos or 'None'}\n"
+            + (f"\nOWNER FEEDBACK TO FIX:\n{owner_feedback_block}\n" if owner_feedback_block else "")
+            + f"\nPlan:\n{json.dumps(plan_data, indent=2)}\n\n"
+            f"REAL SOURCE FILES FROM CODEBASE:\n{real_source_context}\n\n"
+            f"Recent Verified Chat Research:\n{recent_chat_context}\n\n"
+            f"Shared Skills:\n{skills_context}"
+            + retry_block
+        )
+
+        se_res = await _run_agentic_se_attempt(
+            db=db,
+            router=router,
+            worktree_path=worktree_path,
             project_id=project["id"],
             task_id=task_id,
+            builder_role=builder_role,
+            base_prompt=se_prompt,
+            written_files=written_files,
+            execution_trace=execution_trace,
             require_private=require_private,
+            emit_cb=emit_cb,
         )
-        code_payload = _extract_json(code_resp["content"]) or {}
-        files_spec = code_payload.get("files") if isinstance(code_payload, dict) else []
-        if isinstance(files_spec, list) and files_spec:
-            newly_written = _apply_file_edits(worktree_path, files_spec)
-            for f in newly_written:
-                if f not in written_files:
-                    written_files.append(f)
+        checkpoint["execution_trace"] = execution_trace[-30:]
+        meta = se_res.get("metadata") or {}
+        if written_files:
             checkpoint["se_metadata"] = {
-                "short_summary": code_payload.get("short_summary", task["title"]),
-                "dependencies": code_payload.get("dependencies", []),
-                "migrations": code_payload.get("migrations", []),
-                "permissions": code_payload.get("permissions", []),
+                "short_summary": meta.get("short_summary") or task["title"],
+                "dependencies": meta.get("dependencies", []),
+                "migrations": meta.get("migrations", []),
+                "permissions": meta.get("permissions", []),
                 "written_files": written_files,
             }
         else:
-            gate_error_feedback = "SE failed to return a valid JSON object with a non-empty 'files' array."
+            gate_error_feedback = "No files were written or edited yet. Use write_file or edit_file to implement real changes."
             gate_report = {"passed": False, "results": [], "failed_summary": gate_error_feedback}
             continue
 
@@ -415,7 +583,6 @@ async def run_task_pipeline(
             break
         gate_error_feedback = gate_report["failed_summary"]
 
-    # Capture uncommitted git diff (including brand-new untracked files; strictly NO git commit!)
     diff_info = {"status": "", "diff_stat": "", "diff": ""}
     try:
         diff_info = get_worktree_diff(worktree_path)
@@ -426,23 +593,24 @@ async def run_task_pipeline(
     db.update_task(task_id, status=TaskStatus.QA_VERIFY, assigned_role=AgentRole.QA)
     await _emit(
         db, emit_cb, "qa", "verifying",
-        f"QA verifying real gate outputs, diff & acceptance criteria for task #{task_id}",
+        f"QA verifying real gate outputs, execution trace & diff for task #{task_id}",
         project["id"], task_id,
     )
     qa_resp = await router.complete(
         role=AgentRole.QA,
         system_prompt=(
-            "You are a strict QA Engineer. Verify the actual written diff and real gate results against "
-            "the acceptance criteria. Flag any invented endpoints, stub logic, or failing gates. "
+            "You are a strict QA Engineer. Verify the actual written diff, real command/test executions, "
+            "and quality gate outputs against requirements. Reject dummy stubs or failing gates. "
             "Never use em-dash characters. Return concise JSON: "
             '{"verdict": "pass"|"fail", "notes": "short evidence-backed notes", "missing_tests": []}'
         ),
         prompt=(
             f"Task: {task['title']}\nRequirements:\n{task['description']}\n"
             f"Written Files: {written_files}\n"
+            f"Execution Trace:\n{json.dumps(execution_trace[-12:], indent=2)[:2500]}\n"
             f"Quality Gates Passed: {gate_report['passed']}\n"
             f"Gate Results:\n{json.dumps(gate_report['results'], indent=2)[:2500]}\n"
-            f"Git Status:\n{diff_info['status']}\nDiff:\n{diff_info['diff'][:6000]}"
+            f"Diff:\n{diff_info['diff'][:6000]}"
         ),
         temperature=0.0,
         max_tokens=800,
@@ -463,8 +631,8 @@ async def run_task_pipeline(
     tl_resp = await router.complete(
         role=AgentRole.TECH_LEAD,
         system_prompt=(
-            "You are a strict Tech Lead. Review the code diff and real gate outputs against the repo's "
-            "real source code and shared skills. Never use em-dash characters. Return concise JSON: "
+            "You are a strict Tech Lead. Review the real code diff and gate outputs against existing codebase rules. "
+            "Never use em-dash characters. Return concise JSON: "
             '{"approved": true|false, "review_notes": "short notes", '
             '"learned_skill": {"title": "...", "lesson": "..."} | null}'
         ),
@@ -496,7 +664,15 @@ async def run_task_pipeline(
         )
         checkpoint["learned_skill"] = learned_entry
 
-    # ---- Stage 6: Ready for Human Review in VS Code (UNCOMMITTED!) or Blocked ----
+    if is_rework:
+        db.add_lead_message(
+            project_id=project["id"],
+            task_id=task_id,
+            sender="tech_lead",
+            content=f"Completed rework for owner feedback. Status: {'ready for review' if gate_report['passed'] else 'blocked'}.",
+            action_taken=f"Updated {', '.join(written_files)}",
+        )
+
     final_status = (
         TaskStatus.HUMAN_REVIEW
         if (gate_report["passed"] and bool(written_files))
@@ -515,7 +691,7 @@ async def run_task_pipeline(
         (
             f"Task #{task_id} ready for review ({len(written_files)} files, {gates_passed_count}/{gates_total} gates passed, uncommitted)"
             if final_status == TaskStatus.HUMAN_REVIEW
-            else f"Task #{task_id} BLOCKED ({gates_passed_count}/{gates_total} gates passed) - check gate errors"
+            else f"Task #{task_id} BLOCKED ({gates_passed_count}/{gates_total} gates passed) - inspect gate output"
         ),
         project["id"], task_id,
         model_tier=tl_resp["tier"],
@@ -525,6 +701,7 @@ async def run_task_pipeline(
         "task": updated_task,
         "researched_files": read_files,
         "written_files": written_files,
+        "execution_trace": execution_trace,
         "gates": gate_report,
         "qa": qa_data,
         "tech_lead": tl_data,

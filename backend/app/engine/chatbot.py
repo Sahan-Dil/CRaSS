@@ -12,6 +12,8 @@ from app.engine.tools import (
     discover_repo_db_urls,
     tool_list_files,
     tool_read_file,
+    tool_read_logs,
+    tool_run_command,
     tool_run_readonly_sql,
     tool_search_code,
 )
@@ -31,7 +33,9 @@ Format A - Call a tool:
 {"tool": "search_code", "args": {"query": "centerForming", "subpath": ""}}
 {"tool": "read_file", "args": {"path": "frontend/src/services/center.ts", "start_line": 1, "end_line": 120}}
 {"tool": "list_files", "args": {"subpath": ""}}
+{"tool": "read_logs", "args": {"path": "", "tail_lines": 120}}
 {"tool": "run_readonly_sql", "args": {"query": "SELECT id, name, LENGTH(name) FROM m_group WHERE name LIKE '%ALUTHPARA%' LIMIT 20", "repo": ""}}
+{"tool": "run_command", "args": {"command": "npx jest tests/example.test.ts --runInBand", "cwd_subpath": "fused-backend"}}
 {"tool": "save_context", "args": {"note": "Short verified fact about a module, repo, or DB table"}}
 
 Format B - Give your final verified answer (ONLY after inspecting the real files / DB):
@@ -167,6 +171,14 @@ async def _run_agentic_tool_chat(
                 f"Reading {fpath} (L{s_line}-L{e_line})", project["id"], file_path=fpath,
             )
             out = tool_read_file(workspace_root, path=fpath, start_line=s_line, end_line=e_line)
+        elif tool_name == "read_logs":
+            lpath = str(args.get("path") or "")
+            tlines = int(args.get("tail_lines") or 120)
+            await _emit_tool_event(
+                db, emit_cb, "debugger", "reading_logs",
+                f"Reading log trace: {lpath or 'discovering workspace logs'}", project["id"], file_path=lpath or None,
+            )
+            out = tool_read_logs(workspace_root, path=lpath, tail_lines=tlines)
         elif tool_name == "run_readonly_sql":
             sql = str(args.get("query") or "")
             repo_arg = str(args.get("repo") or "")
@@ -175,6 +187,14 @@ async def _run_agentic_tool_chat(
                 f"Running read-only SQL ({repo_arg or 'auto'}): {sql[:90]}", project["id"],
             )
             out = tool_run_readonly_sql(workspace_root, query=sql, repo=repo_arg)
+        elif tool_name == "run_command":
+            cmd = str(args.get("command") or "")
+            cwd_sub = str(args.get("cwd_subpath") or "")
+            await _emit_tool_event(
+                db, emit_cb, "qa", "running_command",
+                f"Running command in {cwd_sub or '.'}: {cmd[:90]}", project["id"],
+            )
+            out = tool_run_command(workspace_root, command=cmd, cwd_subpath=cwd_sub)
         elif tool_name == "save_context":
             note = str(args.get("note") or "").strip()
             if note:

@@ -111,6 +111,7 @@ class TaskOut(BaseModel):
 class LeadFeedbackCreate(BaseModel):
     task_id: Optional[int] = None
     content: str = Field(..., min_length=2)
+    auto_rework: bool = False
 
 
 class AgentEventOut(BaseModel):

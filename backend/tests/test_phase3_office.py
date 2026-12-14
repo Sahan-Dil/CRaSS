@@ -176,7 +176,7 @@ def test_full_pipeline_no_auto_commit_handbook_and_explicit_commit(
                     "steps": ["Create src/math_utils.py", "Create test_math_utils.py"],
                 }
             )
-        elif "writing production-ready code" in system_prompt:
+        elif "executing REAL work" in system_prompt:
             content = json.dumps(
                 {
                     "files": [

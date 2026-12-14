@@ -808,6 +808,17 @@ async def send_lead_feedback(project_id: int, payload: LeadFeedbackCreate) -> di
         task_id=payload.task_id,
     )
     await hub.broadcast({"type": "agent_event", "event": event})
+
+    if payload.auto_rework and payload.task_id:
+        rework = await run_task_pipeline(
+            db=get_db(),
+            router=get_router(),
+            cfg=settings,
+            task_id=payload.task_id,
+            run_gates=True,
+            emit_cb=hub.broadcast,
+        )
+        return {"message": msg, "rework": rework}
     return msg
 
 

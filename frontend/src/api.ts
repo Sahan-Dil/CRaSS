@@ -100,10 +100,10 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ message }),
     }),
-  sendLeadFeedback: (projectId: number, task_id: number, content: string) =>
+  sendLeadFeedback: (projectId: number, task_id: number, content: string, auto_rework = false) =>
     req<Record<string, unknown>>(`/api/projects/${projectId}/lead-feedback`, {
       method: "POST",
-      body: JSON.stringify({ task_id, content }),
+      body: JSON.stringify({ task_id, content, auto_rework }),
     }),
 
   getEvents: (limit = 40) => req<AgentEvent[]>(`/api/events?limit=${limit}`),

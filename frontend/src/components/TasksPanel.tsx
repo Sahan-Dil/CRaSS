@@ -102,16 +102,23 @@ export function TasksPanel({ project, tasks, onRefresh, onNotify }: TasksPanelPr
     }
   };
 
-  const handleFeedback = async (taskId: number) => {
+  const handleFeedback = async (taskId: number, autoRework = false) => {
     const content = (feedbackMap[taskId] || "").trim();
     if (!content) return;
+    setBusyTaskId(taskId);
     try {
-      await api.sendLeadFeedback(project.id, taskId, content);
+      await api.sendLeadFeedback(project.id, taskId, content, autoRework);
       setFeedbackMap((m) => ({ ...m, [taskId]: "" }));
       await onRefresh();
-      onNotify(`Feedback sent to Tech Lead for Task #${taskId}.`);
+      onNotify(
+        autoRework
+          ? `Tech Lead completed rework for Task #${taskId}. Inspect updated diff in VS Code.`
+          : `Feedback queued for Tech Lead on Task #${taskId}.`
+      );
     } catch (err) {
       onNotify(String(err), true);
+    } finally {
+      setBusyTaskId(null);
     }
   };
 
@@ -271,7 +278,53 @@ export function TasksPanel({ project, tasks, onRefresh, onNotify }: TasksPanelPr
                 </pre>
               )}
 
-              {/* Feedback to Tech Lead */}
+              {/* Real Quality Gates & Execution Trace */}
+              {(() => {
+                const cp = (t.last_checkpoint || {}) as {
+                  gates?: { results?: Array<{ name: string; passed: boolean; output_summary?: string }> };
+                  execution_trace?: Array<{ step: number; tool: string; passed?: boolean; summary?: string }>;
+                };
+                const gateResults = cp.gates?.results || [];
+                const trace = cp.execution_trace || [];
+                if (gateResults.length === 0 && trace.length === 0) return null;
+                return (
+                  <div className="mt-2 space-y-1.5">
+                    {gateResults.length > 0 && (
+                      <div className="flex flex-wrap gap-1">
+                        {gateResults.map((g, idx) => (
+                          <span
+                            key={idx}
+                            title={g.output_summary || g.name}
+                            className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                              g.passed
+                                ? "bg-emerald-500/15 text-emerald-300"
+                                : "bg-rose-500/20 text-rose-300"
+                            }`}
+                          >
+                            {g.name}: {g.passed ? "PASS" : "FAIL"}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {trace.length > 0 && (
+                      <details className="rounded-lg border border-slate-800 bg-slate-900/70 px-2 py-1 text-[10px] text-slate-400">
+                        <summary className="cursor-pointer text-sky-300">
+                          Execution Trace ({trace.length} real tool steps)
+                        </summary>
+                        <ul className="mt-1 space-y-0.5 font-mono">
+                          {trace.map((st) => (
+                            <li key={st.step} className="truncate">
+                              {st.step}. [{st.passed === false ? "ERR" : "OK"}] {st.tool} - {st.summary?.slice(0, 90)}
+                            </li>
+                          ))}
+                        </ul>
+                      </details>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {/* Feedback to Tech Lead (with 1-click Auto-Fix Rework) */}
               <div className="mt-2 flex gap-1.5">
                 <input
                   value={feedbackMap[t.id] || ""}
@@ -283,10 +336,11 @@ export function TasksPanel({ project, tasks, onRefresh, onNotify }: TasksPanelPr
                 />
                 <button
                   type="button"
-                  onClick={() => handleFeedback(t.id)}
-                  className="flex items-center gap-1 rounded bg-amber-600/80 px-2 py-1 text-[11px] text-white hover:bg-amber-500"
+                  disabled={isBusy || !(feedbackMap[t.id] || "").trim()}
+                  onClick={() => handleFeedback(t.id, true)}
+                  className="flex items-center gap-1 rounded bg-amber-600/85 px-2 py-1 text-[11px] text-white hover:bg-amber-500 disabled:opacity-40"
                 >
-                  <MessageCircleWarning className="h-3 w-3" /> Lead
+                  <MessageCircleWarning className="h-3 w-3" /> {isBusy ? "Fixing..." : "Lead & Fix"}
                 </button>
               </div>
 

@@ -1,9 +1,13 @@
 import os
 import re
 import sqlite3
+import subprocess
+import time
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import unquote, urlparse
+
+from app.router.compressor import deterministic_compress_log
 
 SKIP_DIRS = {
     ".git",
@@ -387,4 +391,180 @@ def _format_sql_result(sql: str, cols: list[str], rows: list[dict[str, Any]]) ->
         "row_count": len(safe_rows),
         "rows": safe_rows,
         "whitespace_anomalies": whitespace_notes,
+    }
+
+
+# ------------------------------------------------------------------------------
+# Phase 6: Real Log Reader, Surgical File Editor & Safe Script/Test Runner
+# ------------------------------------------------------------------------------
+
+FORBIDDEN_CMD_PATTERNS = (
+    re.compile(r"\bgit\s+(commit|push|merge|rebase|reset\s+--hard|clean\s+-f)", re.IGNORECASE),
+    re.compile(r"\b(rm\s+-rf\s+[/\\~]|del\s+/[fsq]|rmdir\s+/s|format\s+[a-z]:|shutdown|restart-computer)\b", re.IGNORECASE),
+    re.compile(r"\b(drop\s+database|drop\s+table|truncate\s+table)\b", re.IGNORECASE),
+)
+
+
+def tool_read_logs(
+    workspace_root: Path,
+    path: str = "",
+    tail_lines: int = 120,
+) -> dict[str, Any]:
+    """
+    Reads real .log / error trace files inside the workspace and compresses stack noise.
+    If `path` is empty, lists available .log files discovered across the workspace.
+    """
+    root = workspace_root.resolve()
+    if not path or not path.strip():
+        found: list[dict[str, Any]] = []
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+            for fname in filenames:
+                if fname.lower().endswith((".log", ".err", ".out")) or "error" in fname.lower() and fname.lower().endswith(".txt"):
+                    fp = Path(dirpath) / fname
+                    try:
+                        st = fp.stat()
+                        found.append(
+                            {
+                                "path": str(fp.relative_to(root)).replace("\\", "/"),
+                                "size_bytes": st.st_size,
+                                "mtime": int(st.st_mtime),
+                            }
+                        )
+                    except Exception:
+                        continue
+        found.sort(key=lambda x: x["mtime"], reverse=True)
+        return {"discovered_logs": found[:25]}
+
+    target = _resolve_inside_workspace(root, path)
+    if target.name.startswith(".env"):
+        return {"error": "Reading .env files is blocked."}
+    if not target.exists() or not target.is_file():
+        return {"error": f"Log file not found: {path}"}
+
+    lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    n = max(10, min(400, int(tail_lines)))
+    tail = "\n".join(lines[-n:])
+    compressed = deterministic_compress_log(tail, max_output_lines=50)
+    return {
+        "path": str(target.relative_to(root)).replace("\\", "/"),
+        "total_lines": len(lines),
+        "tail_lines_read": min(len(lines), n),
+        "error_signals": compressed["error_signals"],
+        "db_sync_signals": compressed["db_sync_signals"],
+        "suspected_files": compressed["suspected_files"],
+        "compressed_tail": compressed["compressed_text"],
+    }
+
+
+def tool_write_file(workspace_root: Path, path: str, content: str) -> dict[str, Any]:
+    """Safely creates or updates a file inside the workspace (never touches .env or .git)."""
+    target = _resolve_inside_workspace(workspace_root, path)
+    if target.name.startswith(".env") and target.name != ".env.example":
+        return {"error": "Modifying .env secret files is blocked."}
+    if ".git" in target.parts:
+        return {"error": "Modifying .git internals is blocked."}
+
+    clean_content = (content or "").replace("\u2014", "-")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(clean_content, encoding="utf-8")
+    rel = str(target.relative_to(workspace_root.resolve())).replace("\\", "/")
+    return {
+        "written": True,
+        "path": rel,
+        "lines": len(clean_content.splitlines()),
+        "bytes": len(clean_content.encode("utf-8")),
+    }
+
+
+def tool_edit_file(
+    workspace_root: Path,
+    path: str,
+    target_text: str,
+    replacement_text: str,
+) -> dict[str, Any]:
+    """Performs a surgical exact-match replacement inside an existing workspace file."""
+    target = _resolve_inside_workspace(workspace_root, path)
+    if target.name.startswith(".env") and target.name != ".env.example":
+        return {"error": "Modifying .env secret files is blocked."}
+    if not target.exists() or not target.is_file():
+        return {"error": f"File not found: {path}"}
+    if not target_text:
+        return {"error": "target_text cannot be empty."}
+
+    original = target.read_text(encoding="utf-8", errors="replace")
+    count = original.count(target_text)
+    if count == 0:
+        return {"error": "target_text was not found in file. Read the file first to copy exact lines."}
+
+    clean_repl = replacement_text.replace("\u2014", "-")
+    updated = original.replace(target_text, clean_repl)
+    target.write_text(updated, encoding="utf-8")
+    rel = str(target.relative_to(workspace_root.resolve())).replace("\\", "/")
+    return {
+        "edited": True,
+        "path": rel,
+        "replacements": count,
+        "lines": len(updated.splitlines()),
+    }
+
+
+def tool_run_command(
+    workspace_root: Path,
+    command: str,
+    cwd_subpath: str = "",
+    timeout_seconds: int = 90,
+) -> dict[str, Any]:
+    """
+    Executes a real workspace command (running tests, scripts, linters, typecheck, git status/diff).
+    Strictly blocks git commit/push/merge and destructive host commands.
+    """
+    cmd = (command or "").strip()
+    if not cmd:
+        return {"error": "Command cannot be empty."}
+
+    for pat in FORBIDDEN_CMD_PATTERNS:
+        if pat.search(cmd):
+            return {
+                "error": (
+                    f"Command blocked by CRaSS safety policy ({pat.pattern}). "
+                    "Never auto-commit, push, or run destructive commands."
+                )
+            }
+
+    cwd = _resolve_inside_workspace(workspace_root, cwd_subpath)
+    if not cwd.exists() or not cwd.is_dir():
+        return {"error": f"Working directory not found: {cwd_subpath}"}
+
+    t0 = time.perf_counter()
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            shell=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=max(5, min(180, int(timeout_seconds))),
+        )
+        exit_code = proc.returncode
+        raw_out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+    except subprocess.TimeoutExpired:
+        exit_code = 124
+        raw_out = f"Command timed out after {timeout_seconds}s"
+    except Exception as exc:
+        exit_code = 1
+        raw_out = f"Execution error: {exc}"
+
+    duration_ms = int((time.perf_counter() - t0) * 1000)
+    compressed = deterministic_compress_log(raw_out, max_output_lines=45)
+    return {
+        "command": cmd,
+        "cwd": cwd_subpath or ".",
+        "exit_code": exit_code,
+        "passed": exit_code == 0,
+        "duration_ms": duration_ms,
+        "output": compressed["compressed_text"] or raw_out[:2000],
+        "error_signals": compressed["error_signals"][:10],
     }
