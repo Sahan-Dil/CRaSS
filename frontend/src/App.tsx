@@ -112,12 +112,12 @@ export function App() {
     }
   };
 
-  const handleCreateProject = async (name: string, stack: string) => {
+  const handleCreateProject = async (name: string, rootPath?: string) => {
     try {
-      const created = await api.createWorkspaceProject(name, stack);
+      const created = await api.createWorkspaceProject(name, rootPath);
       await refreshCore();
       setSelectedProjectId(created.id);
-      notify(`Created project '${created.name}' with local Git repo.`);
+      notify(`Project '${created.name}' added (root: ${created.path}).`);
     } catch (err) {
       notify(String(err), true);
     }

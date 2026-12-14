@@ -174,8 +174,14 @@ class WorkspaceSelectRequest(BaseModel):
 
 class WorkspaceProjectCreateRequest(BaseModel):
     name: str = Field(..., min_length=2, max_length=80)
-    stack: Literal["nextjs-react", "node-nest-express", "react-native", "python-ml", "generic"] = "nextjs-react"
-    init_git: bool = True
+    path: Optional[str] = Field(
+        default=None,
+        description="Optional explicit root directory path; defaults to <workspace_root>/<name>.",
+    )
+    scaffold_docs: bool = Field(
+        default=False,
+        description="Optional: scaffold AGENTS.md & docs/PROJECT_HANDBOOK.md (never creates a Git repo).",
+    )
 
 
 class SkillAppendRequest(BaseModel):

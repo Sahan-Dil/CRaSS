@@ -18,6 +18,7 @@ export interface WorkspaceDir {
   name: string;
   path: string;
   is_git_repo: boolean;
+  sub_repo_count?: number;
   has_agents_md: boolean;
   has_handbook: boolean;
   registered_project_id?: number | null;

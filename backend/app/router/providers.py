@@ -44,8 +44,13 @@ class ProviderSpec:
 
     def is_configured(self) -> bool:
         if self.kind == "antigravity_sdk":
+            if shutil.which("agy") is not None:
+                return True
             try:
-                return importlib.util.find_spec("google.antigravity") is not None
+                return (
+                    importlib.util.find_spec("google.antigravity") is not None
+                    and bool(self.api_key)
+                )
             except ModuleNotFoundError:
                 return False
         if self.kind == "claude_code_cli":
@@ -121,13 +126,13 @@ class MultiProviderRouter:
             ),
             "antigravity_pro": ProviderSpec(
                 id="antigravity_pro",
-                display_name="Antigravity (Google One Pro)",
+                display_name="Google One Pro (Antigravity Package)",
                 kind="antigravity_sdk",
                 tier="flagship",
                 is_private=True,
-                base_url="antigravity://local-sdk",
-                model="gemini-pro-antigravity",
-                api_key="",
+                base_url="agy",
+                model=c.gemini_free_model,
+                api_key=c.gemini_api_key,
                 input_cost_per_1m=0.0,
                 output_cost_per_1m=0.0,
             ),
@@ -450,12 +455,50 @@ class MultiProviderRouter:
     async def _call_antigravity(
         self, spec: ProviderSpec, system_prompt: str, prompt: str
     ) -> dict[str, Any]:
-        """Optional Antigravity Python SDK adapter (active only when Google One Pro toggle is ON)."""
-        if not spec.is_configured():
-            raise RouterError("google-antigravity SDK not installed; falling back to API pool.")
+        """
+        Antigravity / Google One Pro adapter:
+        1. Uses installed `agy` CLI subscription session when available on PATH.
+        2. Otherwise uses `google-antigravity` Python SDK with free GEMINI_API_KEY.
+        """
+        agy_cli = shutil.which("agy")
+        if agy_cli:
+            combined = f"System Instructions:\n{system_prompt}\n\nRequest:\n{prompt}"
+            proc = await asyncio.create_subprocess_exec(
+                agy_cli,
+                "-p",
+                combined,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=90.0)
+            stdout = stdout_b.decode("utf-8", errors="replace").strip()
+            stderr = stderr_b.decode("utf-8", errors="replace").strip()
+            if proc.returncode == 0 and stdout:
+                return {
+                    "content": stdout,
+                    "prompt_tokens": max(1, len(combined) // 4),
+                    "completion_tokens": max(1, len(stdout) // 4),
+                }
+            # If agy CLI didn't succeed, fall through to SDK if available
+            if not spec.api_key:
+                raise RouterError(f"agy CLI failed (code {proc.returncode}): {stderr or stdout[:200]}")
+
+        try:
+            has_sdk = importlib.util.find_spec("google.antigravity") is not None
+        except ModuleNotFoundError:
+            has_sdk = False
+        if not has_sdk or not spec.api_key:
+            raise RouterError(
+                "Antigravity CLI ('agy') not on PATH and SDK fallback needs GEMINI_API_KEY; falling back to free pool."
+            )
+
         from google.antigravity import Agent, LocalAgentConfig  # type: ignore
 
-        config = LocalAgentConfig(system_instructions=system_prompt)
+        config = LocalAgentConfig(
+            system_instructions=system_prompt,
+            api_key=spec.api_key,
+            model=spec.model,
+        )
         chunks: list[str] = []
         async with Agent(config) as agent:
             response = await agent.chat(prompt)

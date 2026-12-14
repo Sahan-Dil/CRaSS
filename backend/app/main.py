@@ -210,9 +210,9 @@ async def workspace_create_project(payload: WorkspaceProjectCreateRequest) -> di
         created = create_project_in_workspace(
             workspace_root=ws_root,
             name=payload.name,
-            stack=payload.stack,
             templates_dir=settings.resolved_templates_dir(),
-            init_git=payload.init_git,
+            project_path=payload.path,
+            scaffold_docs=payload.scaffold_docs,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

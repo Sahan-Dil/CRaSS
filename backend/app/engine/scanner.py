@@ -48,20 +48,17 @@ def _run_prefix(pm: str) -> str:
     return "npm run"
 
 
-def scan_project(project_path: Path, templates_dir: Path) -> dict[str, Any]:
-    """Scans a target project directory to detect stack, tools, package manager, and gates."""
-    if not project_path.exists() or not project_path.is_dir():
-        raise ValueError(f"Project directory does not exist: {project_path}")
-
+def _scan_single_folder(folder: Path) -> dict[str, Any]:
+    """Detects stack, tools, scripts, and package manager for a single repo folder."""
     detected_tools: list[str] = []
     scripts: dict[str, str] = {}
     deps: dict[str, str] = {}
     package_manager = "unknown"
-    primary_stack = "generic"
+    stack = "workspace"
 
-    pkg_json_path = project_path / "package.json"
+    pkg_json_path = folder / "package.json"
     if pkg_json_path.exists():
-        package_manager = _detect_js_package_manager(project_path)
+        package_manager = _detect_js_package_manager(folder)
         try:
             pkg = json.loads(pkg_json_path.read_text(encoding="utf-8"))
             scripts = pkg.get("scripts", {}) or {}
@@ -71,21 +68,21 @@ def scan_project(project_path: Path, templates_dir: Path) -> dict[str, Any]:
             pass
 
         if "react-native" in deps or "expo" in deps:
-            primary_stack = "react-native"
+            stack = "react-native"
             detected_tools.append("React Native")
             if "expo" in deps:
                 detected_tools.append("Expo")
         elif "next" in deps:
-            primary_stack = "nextjs-react"
+            stack = "nextjs-react"
             detected_tools.append("Next.js")
         elif "@nestjs/core" in deps:
-            primary_stack = "node-nest-express"
+            stack = "node-nest-express"
             detected_tools.append("NestJS")
         elif "express" in deps or "fastify" in deps:
-            primary_stack = "node-nest-express"
+            stack = "node-nest-express"
             detected_tools.append("Express" if "express" in deps else "Fastify")
         elif "react" in deps:
-            primary_stack = "nextjs-react"
+            stack = "nextjs-react"
             detected_tools.append("React")
 
         for tool, label in (
@@ -104,18 +101,18 @@ def scan_project(project_path: Path, templates_dir: Path) -> dict[str, Any]:
             if tool in deps and label not in detected_tools:
                 detected_tools.append(label)
 
-    # Python / ML detection (either primary or companion)
     has_python = any(
-        (project_path / f).exists() for f in ("pyproject.toml", "requirements.txt", "setup.py")
+        (folder / f).exists() for f in ("pyproject.toml", "requirements.txt", "setup.py")
     )
     if has_python:
-        if primary_stack == "generic":
-            primary_stack = "python-ml"
-            package_manager = "uv" if (project_path / "uv.lock").exists() else "pip"
-        detected_tools.append("Python")
+        if stack == "workspace":
+            stack = "python-ml"
+            package_manager = "uv" if (folder / "uv.lock").exists() else "pip"
+        if "Python" not in detected_tools:
+            detected_tools.append("Python")
         req_text = ""
         for f in ("requirements.txt", "pyproject.toml"):
-            fp = project_path / f
+            fp = folder / f
             if fp.exists():
                 req_text += fp.read_text(encoding="utf-8", errors="replace").lower()
         for kw, label in (
@@ -129,7 +126,57 @@ def scan_project(project_path: Path, templates_dir: Path) -> dict[str, Any]:
             if kw in req_text and label not in detected_tools:
                 detected_tools.append(label)
 
-    # Resolve runnable quality gates from template + actual package.json scripts
+    return {
+        "stack": stack,
+        "detected_tools": detected_tools,
+        "scripts": scripts,
+        "package_manager": package_manager,
+    }
+
+
+def scan_project(project_path: Path, templates_dir: Path) -> dict[str, Any]:
+    """
+    Auto-scans a project root folder AND immediate child repo folders (multi-repo support).
+    No manual language selection required.
+    """
+    if not project_path.exists() or not project_path.is_dir():
+        raise ValueError(f"Project directory does not exist: {project_path}")
+
+    root_scan = _scan_single_folder(project_path)
+    primary_stack = root_scan["stack"]
+    package_manager = root_scan["package_manager"]
+    scripts = root_scan["scripts"]
+    detected_tools = list(root_scan["detected_tools"])
+
+    top_dirs = sorted(
+        [
+            p.name
+            for p in project_path.iterdir()
+            if p.is_dir() and p.name not in IGNORED_DIRS and not p.name.startswith(".")
+        ]
+    )[:25]
+
+    # Inspect immediate child repos/subprojects inside a multi-repo project root
+    sub_stacks: set[str] = set()
+    sub_repos: list[str] = []
+    for dname in top_dirs:
+        child = project_path / dname
+        if (child / ".git").exists() or (child / "package.json").exists() or (child / "requirements.txt").exists():
+            child_scan = _scan_single_folder(child)
+            if child_scan["stack"] != "workspace":
+                sub_stacks.add(child_scan["stack"])
+                sub_repos.append(f"{dname} ({child_scan['stack']})")
+            elif (child / ".git").exists():
+                sub_repos.append(dname)
+            for t in child_scan["detected_tools"]:
+                if t not in detected_tools:
+                    detected_tools.append(t)
+
+    if len(sub_repos) >= 2 or (primary_stack == "workspace" and len(sub_stacks) > 1):
+        primary_stack = "multi-repo"
+    elif primary_stack == "workspace" and len(sub_stacks) == 1:
+        primary_stack = next(iter(sub_stacks))
+
     template = _load_gate_template(templates_dir, primary_stack)
     resolved_gates: list[dict[str, Any]] = []
     prefix = _run_prefix(package_manager)
@@ -149,21 +196,14 @@ def scan_project(project_path: Path, templates_dir: Path) -> dict[str, Any]:
                 }
             )
 
-    top_dirs = sorted(
-        [
-            p.name
-            for p in project_path.iterdir()
-            if p.is_dir() and p.name not in IGNORED_DIRS and not p.name.startswith(".")
-        ]
-    )[:15]
-
     return {
         "primary_stack": primary_stack,
-        "detected_tools": detected_tools or ["Generic"],
+        "detected_tools": detected_tools or ["Auto-Detected Workspace"],
         "package_manager": package_manager,
         "gates": resolved_gates,
         "default_branch": detect_default_branch(project_path),
         "top_dirs": top_dirs,
+        "sub_repos": sub_repos,
     }
 
 
@@ -179,8 +219,8 @@ def scaffold_project_docs(
     gates_md = "\n".join(
         f"- **{g['name']}** (`{'required' if g['required'] else 'optional'}`): `{g['command']}`"
         for g in scan_result.get("gates", [])
-    ) or "- Configure project lint/test/build commands in CRaSS."
-    gate_summary = ", ".join(f"`{g['command']}`" for g in scan_result.get("gates", [])) or "None detected"
+    ) or "- Auto-detected per repo inside this workspace."
+    gate_summary = ", ".join(f"`{g['command']}`" for g in scan_result.get("gates", [])) or "Per-repo gates"
     key_dirs_md = "\n".join(f"  - `{d}/`" for d in scan_result.get("top_dirs", [])) or "  - *(root)*"
 
     replacements = {

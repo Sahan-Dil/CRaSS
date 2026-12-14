@@ -90,22 +90,32 @@ def test_workspace_multi_project_creation_and_shared_skills(office_env) -> None:
     assert sel.status_code == 200
     assert Path(sel.json()["workspace_root"]) == ws_root.resolve()
 
-    # Create two independent local Git projects inside the same workspace root
+    # Pre-populate a multi-repo folder inside workspace root (Next.js + Python sub-repos)
+    multi = ws_root / "ClientPlatform"
+    (multi / "web").mkdir(parents=True)
+    (multi / "web" / "package.json").write_text(
+        '{"name":"web","dependencies":{"next":"15.0.0","react":"19.0.0"}}', encoding="utf-8"
+    )
+    (multi / "ml").mkdir(parents=True)
+    (multi / "ml" / "requirements.txt").write_text("fastapi\ntorch\n", encoding="utf-8")
+
+    # Create/register projects without selecting any language and NEVER creating a Git repo
     p1 = client.post(
         "/api/workspace/create-project",
-        json={"name": "Admin Portal", "stack": "nextjs-react"},
+        json={"name": "ClientPlatform"},
     )
     p2 = client.post(
         "/api/workspace/create-project",
-        json={"name": "ML Scorer", "stack": "python-ml"},
+        json={"name": "Empty New Project"},
     )
     assert p1.status_code == 200
     assert p2.status_code == 200
-    assert p1.json()["primary_stack"] == "nextjs-react"
-    assert p2.json()["primary_stack"] == "python-ml"
-    assert (Path(p1.json()["path"]) / ".git").exists()
-    assert (Path(p2.json()["path"]) / "AGENTS.md").exists()
-    assert (Path(p2.json()["path"]) / "docs" / "PROJECT_HANDBOOK.md").exists()
+    assert p1.json()["primary_stack"] == "multi-repo"
+    assert "Next.js" in p1.json()["detected_tools"]
+    assert "Python" in p1.json()["detected_tools"]
+    # Strict rule: creating a project must NEVER run git init or create boilerplate
+    assert not (Path(p1.json()["path"]) / ".git").exists()
+    assert not (Path(p2.json()["path"]) / ".git").exists()
 
     ws = client.get("/api/workspace").json()
     assert len(ws["directories"]) == 2
@@ -119,7 +129,7 @@ def test_workspace_multi_project_creation_and_shared_skills(office_env) -> None:
         json={
             "title": "Zod Strict DTOs",
             "lesson": "Always parse request body with zod strict mode.",
-            "project_name": "Admin Portal",
+            "project_name": "ClientPlatform",
             "stack": "nextjs-react",
         },
     )
@@ -131,11 +141,23 @@ def test_workspace_multi_project_creation_and_shared_skills(office_env) -> None:
 def test_full_pipeline_no_auto_commit_handbook_and_explicit_commit(
     office_env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    client, _db, test_router, _ws, skills_copy = office_env
+    client, _db, test_router, ws_root, skills_copy = office_env
+
+    # Create an existing local Git repo (simulating user's real repo inside workspace)
+    repo_dir = ws_root / "PyService"
+    repo_dir.mkdir(parents=True)
+    (repo_dir / "requirements.txt").write_text("fastapi\npytest\n", encoding="utf-8")
+    (repo_dir / "src").mkdir()
+    (repo_dir / "src" / "main.py").write_text("def ok(): return True\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-b", "main"], cwd=str(repo_dir), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo_dir), check=True)
+    subprocess.run(["git", "config", "user.email", "test@crass.local"], cwd=str(repo_dir), check=True)
+    subprocess.run(["git", "add", "."], cwd=str(repo_dir), check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo_dir), check=True, capture_output=True)
 
     proj = client.post(
-        "/api/workspace/create-project",
-        json={"name": "Py Service", "stack": "python-ml"},
+        "/api/projects",
+        json={"path": str(repo_dir), "scaffold_docs": True},
     ).json()
 
     # Mock multi-agent role outputs cleanly
@@ -261,7 +283,7 @@ def test_project_context_chatbot_modes(office_env, monkeypatch: pytest.MonkeyPat
     client, _db, test_router, _ws, _skills = office_env
     proj = client.post(
         "/api/workspace/create-project",
-        json={"name": "Chat Target", "stack": "node-nest-express"},
+        json={"name": "Chat Target"},
     ).json()
 
     async def fake_invoke(spec: ProviderSpec, *args, **kwargs) -> dict[str, Any]:
