@@ -158,9 +158,19 @@ class MultiProviderRouter:
                 model=c.nvidia_nim_model,
                 api_key=c.nvidia_nim_api_key,
             ),
+            "gemini_strong": ProviderSpec(
+                id="gemini_strong",
+                display_name="Google AI Studio (Free Gemini 3 Flash)",
+                kind="gemini_native",
+                tier="free",
+                is_private=False,
+                base_url="https://generativelanguage.googleapis.com/v1beta",
+                model=c.gemini_strong_model,
+                api_key=c.gemini_api_key,
+            ),
             "gemini_free": ProviderSpec(
                 id="gemini_free",
-                display_name="Google AI Studio (Free Gemini Flash)",
+                display_name="Google AI Studio (Fast Flash-Lite)",
                 kind="gemini_native",
                 tier="free",
                 is_private=False,
@@ -178,9 +188,19 @@ class MultiProviderRouter:
                 model=c.groq_free_model,
                 api_key=c.groq_api_key,
             ),
+            "openrouter_strong_free": ProviderSpec(
+                id="openrouter_strong_free",
+                display_name="OpenRouter (Free 550B Coder)",
+                kind="openai_compat",
+                tier="free",
+                is_private=False,
+                base_url="https://openrouter.ai/api/v1",
+                model=c.openrouter_strong_free_model,
+                api_key=c.openrouter_api_key,
+            ),
             "openrouter_free": ProviderSpec(
                 id="openrouter_free",
-                display_name="OpenRouter (:free Pool)",
+                display_name="OpenRouter (:free Auto Pool)",
                 kind="openai_compat",
                 tier="free",
                 is_private=False,
@@ -277,7 +297,7 @@ class MultiProviderRouter:
             if rt["enable_google_one_pro"]:
                 order.append("antigravity_pro")
             if rt["prefer_free_tier"] and not require_private:
-                order.extend(["nvidia_nim", "gemini_free", "openrouter_free"])
+                order.extend(["nvidia_nim", "gemini_strong", "openrouter_strong_free", "gemini_free", "openrouter_free"])
             order.extend([
                 "deepseek_pro",
                 "openrouter_paid",
@@ -289,7 +309,7 @@ class MultiProviderRouter:
         elif role_val in ("se", "qa"):
             order = []
             if rt["prefer_free_tier"] and not require_private:
-                order.extend(["nvidia_nim", "gemini_free", "openrouter_free", "groq_free"])
+                order.extend(["nvidia_nim", "gemini_strong", "openrouter_strong_free", "gemini_free", "openrouter_free", "groq_free"])
             order.extend(["deepseek_fast", "openai_fast", "openrouter_paid"])
             if rt["enable_claude_code_pro"]:
                 order.append("claude_code_pro")

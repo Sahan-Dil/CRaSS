@@ -6,16 +6,18 @@ from typing import Any, Awaitable, Callable, Optional
 from app.config import Settings
 from app.db.database import OfficeDB
 from app.db.schemas import AgentRole, TaskStatus
-from app.engine.gates import run_quality_gates
+from app.engine.gates import run_multi_repo_quality_gates
 from app.engine.handbook import update_project_handbook
 from app.engine.indexer import load_workspace_knowledge
 from app.engine.skills import append_learned_skill, load_context_skills
+from app.engine.tools import SKIP_DIRS, tool_read_file
 from app.engine.worktree import create_task_worktree, get_worktree_diff, is_git_repo
 from app.router.providers import MultiProviderRouter
 
 EventEmitter = Callable[[dict[str, Any]], Awaitable[None]]
 
 JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\}|\[.*?\])\s*```", re.DOTALL)
+PATH_MENTION_RE = re.compile(r"([A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)+/?)")
 
 
 def _extract_json(text: str) -> Any:
@@ -26,7 +28,6 @@ def _extract_json(text: str) -> Any:
     try:
         return json.loads(candidate)
     except Exception:
-        # Fallback: try slicing between first {/[ and last }/]
         for open_ch, close_ch in (("{", "}"), ("[", "]")):
             s = candidate.find(open_ch)
             e = candidate.rfind(close_ch)
@@ -39,16 +40,107 @@ def _extract_json(text: str) -> Any:
 
 
 def _list_repo_tree(root: Path, max_files: int = 80) -> list[str]:
-    skip = {".git", "node_modules", ".next", "dist", "build", ".venv", "__pycache__", ".crass-worktrees"}
     files: list[str] = []
     for p in sorted(root.rglob("*")):
-        if any(part in skip for part in p.parts):
+        if any(part in SKIP_DIRS for part in p.parts):
             continue
         if p.is_file():
             files.append(str(p.relative_to(root)).replace("\\", "/"))
             if len(files) >= max_files:
                 break
     return files
+
+
+def _collect_real_source_context(
+    worktree_path: Path,
+    task_text: str,
+    max_total_chars: int = 26000,
+) -> tuple[str, list[str]]:
+    """
+    Deterministically reads REAL source files referenced by the task prompt (and target child repo
+    configs/auth/AGENTS.md/style examples) BEFORE SSE plans or SE writes code.
+    Prevents agents from ever inventing fake routes, DTO fields, or imports.
+    """
+    root = worktree_path.resolve()
+    files_to_read: list[Path] = []
+    detected_child_repos: set[Path] = set()
+
+    def _add_file(fp: Path) -> None:
+        if (
+            fp.exists()
+            and fp.is_file()
+            and not fp.name.startswith(".env")
+            and fp not in files_to_read
+            and fp.stat().st_size < 180_000
+        ):
+            files_to_read.append(fp)
+
+    # 1. Inspect every file or folder path explicitly mentioned in the task prompt
+    for raw_match in PATH_MENTION_RE.findall(task_text):
+        cleaned = raw_match.strip().rstrip(".,:;)")
+        cand = (root / cleaned).resolve()
+        if not str(cand).lower().startswith(str(root).lower()):
+            continue
+        parts = Path(cleaned).parts
+        if parts and (root / parts[0]).is_dir():
+            detected_child_repos.add((root / parts[0]).resolve())
+
+        if cand.is_file():
+            _add_file(cand)
+        elif cand.is_dir():
+            # Read key source files inside the mentioned directory (router, handlers, DTOs, services)
+            for child in sorted(cand.iterdir(), key=lambda p: p.name.lower()):
+                if child.is_file() and child.suffix.lower() in (".ts", ".tsx", ".js", ".jsx", ".py", ".prisma"):
+                    _add_file(child)
+                elif child.is_dir() and child.name.lower() in ("data", "dto", "types", "service", "services"):
+                    for sub in sorted(child.iterdir(), key=lambda p: p.name.lower())[:3]:
+                        if sub.is_file():
+                            _add_file(sub)
+
+    # 2. For each touched child repo (or root itself), read AGENTS.md, package.json, tsconfig, auth, and 1 test style ref
+    target_repos = sorted(detected_child_repos) if detected_child_repos else [root]
+    for repo in target_repos[:2]:
+        for cfg_name in ("AGENTS.md", "package.json", "tsconfig.json", ".eslintrc.js", ".eslintrc.json", "jest.config.cjs"):
+            _add_file(repo / cfg_name)
+
+        # Find auth router/service if auth/login is mentioned in the task
+        if any(k in task_text.lower() for k in ("auth", "login", "token", "bearer", "credential")):
+            for auth_dir in (repo / "src" / "modules" / "auth", repo / "src" / "auth"):
+                if auth_dir.exists() and auth_dir.is_dir():
+                    for f in sorted(auth_dir.glob("*.ts"))[:3]:
+                        _add_file(f)
+
+        # Find main app router/index so agent sees real API mount prefixes (e.g. /v2/centerforming)
+        for entry in (
+            repo / "src" / "app.ts",
+            repo / "src" / "routes.ts",
+            repo / "src" / "router.ts",
+            repo / "src" / "index.ts",
+            repo / "src" / "modules" / "index.ts",
+        ):
+            _add_file(entry)
+
+    # 3. Assemble compact numbered excerpts up to max_total_chars
+    blocks: list[str] = []
+    read_rel_paths: list[str] = []
+    used_chars = 0
+
+    for fp in files_to_read[:22]:
+        rel = str(fp.relative_to(root)).replace("\\", "/")
+        res = tool_read_file(root, rel, start_line=1, end_line=150)
+        if "error" in res:
+            continue
+        snippet = f"=== REAL FILE: {rel} (lines {res['start_line']}-{res['end_line']} of {res['total_lines']}) ===\n{res['content']}"
+        if used_chars + len(snippet) > max_total_chars:
+            remaining = max_total_chars - used_chars
+            if remaining < 400:
+                break
+            snippet = snippet[:remaining] + "\n... [truncated]"
+        blocks.append(snippet)
+        read_rel_paths.append(rel)
+        used_chars += len(snippet)
+
+    return "\n\n".join(blocks), read_rel_paths
 
 
 def _apply_file_edits(worktree_path: Path, files: list[dict[str, Any]]) -> list[str]:
@@ -70,6 +162,15 @@ def _apply_file_edits(worktree_path: Path, files: list[dict[str, Any]]) -> list[
         target.write_text(content, encoding="utf-8")
         written.append(rel.replace("\\", "/"))
     return written
+
+
+def _read_current_written_files(worktree_path: Path, written_files: list[str]) -> str:
+    blocks: list[str] = []
+    for rel in written_files[:6]:
+        res = tool_read_file(worktree_path, rel, start_line=1, end_line=220)
+        if "content" in res:
+            blocks.append(f"=== CURRENT WRITTEN FILE: {rel} ===\n{res['content']}")
+    return "\n\n".join(blocks)[:12000]
 
 
 async def _emit(
@@ -108,12 +209,13 @@ async def run_task_pipeline(
 ) -> dict[str, Any]:
     """
     Executes the full CRaSS multi-agent pipeline for a task:
-    1. SSE plans the changes using project AGENTS.md + Handbook + shared CRaSS skills
-    2. SE (or Debugger) writes code & tests inside an isolated Git branch worktree (NO auto-commit)
-    3. Deterministic Quality Gates run lint/typecheck/build/test with retry loop
-    4. QA verifies diff & acceptance criteria
-    5. Tech Lead reviews patterns and updates shared CRaSS skills if a new lesson is learned
-    6. Stops at `human_review` so owner can inspect the uncommitted branch in VS Code!
+    0. Reads REAL target codebase files, configs, auth, and recent chat findings first
+    1. SSE plans exact file edits & real contracts (no invented endpoints/DTOs)
+    2. SE (or Debugger) writes real code & tests (NO auto-commit)
+    3. Real child-repo Quality Gates run TypeScript / ESLint / Jest / Pytest with retry loop
+    4. QA verifies real diff + gate results against acceptance criteria
+    5. Tech Lead reviews patterns and updates shared CRaSS skills
+    6. Stops at `human_review` (or `blocked` if gates failed) uncommitted for VS Code review!
     """
     task = db.get_task(task_id)
     if not task:
@@ -128,6 +230,13 @@ async def run_task_pipeline(
     workspace_knowledge = load_workspace_knowledge(project_path, cfg.resolved_knowledge_dir())
     saved_notes = project.get("context_notes") or ""
 
+    recent_chat = db.list_chat_messages(project_id=project["id"], limit=6)
+    recent_chat_context = "\n\n".join(
+        f"[{m['sender']} ({m['mode']})]: {m['content'][:1200]}"
+        for m in recent_chat
+        if m["sender"] == "assistant"
+    )[-4000:]
+
     agents_md = ""
     if (project_path / "AGENTS.md").exists():
         agents_md = (project_path / "AGENTS.md").read_text(encoding="utf-8", errors="replace")[:3000]
@@ -136,7 +245,7 @@ async def run_task_pipeline(
     if hb_file.exists():
         handbook_md = hb_file.read_text(encoding="utf-8", errors="replace")[:2500]
 
-    # Ensure isolated branch worktree for single-repo roots, or bind workspace root for multi-repo roots
+    # Single-repo roots get an isolated Git branch worktree; multi-repo roots bind workspace root
     worktree_path = Path(task["worktree_path"]) if task["worktree_path"] else project_path
     if not task["worktree_path"]:
         if is_git_repo(project_path):
@@ -155,44 +264,59 @@ async def run_task_pipeline(
     repo_files = _list_repo_tree(worktree_path)
     checkpoint: dict[str, Any] = dict(task.get("last_checkpoint") or {})
 
+    # ---- Stage 0.5: Real Source Code Research ----
+    await _emit(
+        db, emit_cb, "sse", "reading_codebase",
+        f"SSE reading real target files & repo configs for task #{task_id}",
+        project["id"], task_id, model_tier="tool",
+    )
+    real_source_context, read_files = _collect_real_source_context(
+        worktree_path, f"{task['title']}\n{task['description']}\n{task['acceptance_criteria']}"
+    )
+    checkpoint["researched_files"] = read_files
+
     # ---- Stage 1: SSE Planning ----
     db.update_task(task_id, status=TaskStatus.PLANNING, assigned_role=AgentRole.SSE)
     await _emit(
         db, emit_cb, "sse", "planning",
-        f"SSE planning task #{task_id}: {task['title']}",
+        f"SSE planning task #{task_id} using {len(read_files)} verified source file(s)",
         project["id"], task_id,
     )
     plan_resp = await router.complete(
         role=AgentRole.SSE,
         system_prompt=(
-            "You are a Senior Software Engineer (SSE). Follow all shared skills and project rules. "
-            "Never use em-dash characters. Return concise JSON with keys: "
-            "summary, files_to_modify (list of paths), test_files (list of paths), "
-            "migrations (list), permissions (list), steps (list of strings)."
+            "You are a Principal Senior Software Engineer (SSE). You MUST base every route path, "
+            "DTO field name, import, auth flow, and test command strictly on the REAL SOURCE FILES provided below. "
+            "NEVER invent placeholder routes or fake payload fields. Never use em-dash characters. "
+            "Return concise JSON with keys: summary, files_to_modify (exact relative paths from workspace root), "
+            "test_files, verified_endpoints (list of exact method + path + payload fields from the real code), "
+            "migrations, permissions, steps."
         ),
         prompt=(
             f"Project: {project['name']} ({project['primary_stack']})\n"
             f"Task #{task_id} [{task['task_type']}]: {task['title']}\n"
             f"Description:\n{task['description']}\n"
             f"Acceptance Criteria:\n{task['acceptance_criteria']}\n\n"
-            f"Repo Files:\n{chr(10).join(repo_files)}\n\n"
-            f"Project AGENTS.md:\n{agents_md}\n\n"
-            f"Project Handbook:\n{handbook_md}\n\n"
+            f"REAL SOURCE FILES READ FROM WORKSPACE ({len(read_files)} files):\n{real_source_context}\n\n"
+            f"Recent Verified Chat Research:\n{recent_chat_context}\n\n"
             f"Workspace Indexed Knowledge:\n{workspace_knowledge}\n\n"
             f"Saved Project Context Notes:\n{saved_notes}\n\n"
-            f"Shared CRaSS Skills:\n{skills_context}"
+            f"Project AGENTS.md:\n{agents_md}\n\n"
+            f"Project Handbook:\n{handbook_md}\n\n"
+            f"Shared CRaSS Skills:\n{skills_context}\n\n"
+            f"Repo Tree Sample:\n{chr(10).join(repo_files[:40])}"
         ),
         temperature=0.1,
-        max_tokens=1400,
+        max_tokens=2400,
         project_id=project["id"],
         task_id=task_id,
         require_private=require_private,
     )
-    plan_data = _extract_json(plan_resp["content"]) or {"summary": plan_resp["content"][:800], "steps": []}
+    plan_data = _extract_json(plan_resp["content"]) or {"summary": plan_resp["content"][:1200], "steps": []}
     checkpoint["plan"] = plan_data
     db.update_task(task_id, last_checkpoint=checkpoint)
 
-    # ---- Stage 2 & 3: SE / Debugger Coding + Quality Gate Retry Loop ----
+    # ---- Stage 2 & 3: SE / Debugger Coding + Real Child-Repo Quality Gates ----
     builder_role = (
         AgentRole.DEBUGGER
         if task["task_type"] in ("incident_debug", "db_sync")
@@ -212,28 +336,42 @@ async def run_task_pipeline(
         )
         await _emit(
             db, emit_cb, builder_role.value, "coding",
-            f"{builder_role.value.upper()} implementing attempt {attempt}/{max_retries} on branch {task.get('branch_name') or 'workspace'}",
+            f"{builder_role.value.upper()} implementing attempt {attempt}/{max_retries}",
             project["id"], task_id,
         )
+
+        retry_block = ""
+        if gate_error_feedback:
+            current_code = _read_current_written_files(worktree_path, written_files)
+            retry_block = (
+                f"\n\nYOUR PREVIOUS ATTEMPT FAILED REAL QUALITY GATES! FIX EVERY ERROR BELOW:\n"
+                f"{gate_error_feedback}\n\nCURRENT WRITTEN FILES:\n{current_code}"
+            )
 
         code_resp = await router.complete(
             role=builder_role,
             system_prompt=(
-                "You are an expert Software Engineer. Implement the plan cleanly following existing codebase rules. "
-                "Include automated tests for new logic/APIs. Never use em-dash characters anywhere. "
-                "Respond ONLY with JSON: "
-                '{"files": [{"path": "relative/path.ts", "content": "full file content"}], '
+                "You are a Senior Software Engineer writing production-ready code. "
+                "STRICT RULES:\n"
+                "1. Use ONLY the EXACT endpoint paths, HTTP methods, request/response field names, "
+                "auth flow, installed packages (check package.json), and TypeScript/ESLint rules from the REAL SOURCE FILES below.\n"
+                "2. Write complete, well-typed code with proper TypeScript types (no implicit any or Record indexing errors) "
+                "and real passing unit tests that match the repo's Jest/Vitest/Pytest configuration.\n"
+                "3. Never use em-dash characters anywhere.\n"
+                "4. Respond ONLY with a single JSON object:\n"
+                '{"files": [{"path": "relative/path.ts", "content": "complete file content"}], '
                 '"short_summary": "1 line summary", "dependencies": [], "migrations": [], "permissions": []}'
             ),
             prompt=(
-                f"Task: {task['title']}\nPlan:\n{json.dumps(plan_data, indent=2)}\n"
-                f"Workspace Indexed Knowledge:\n{workspace_knowledge}\n"
-                f"Saved Project Context Notes:\n{saved_notes}\n"
-                f"Shared Skills:\n{skills_context}\n"
-                + (f"\nPrevious Gate Failure to Fix:\n{gate_error_feedback}" if gate_error_feedback else "")
+                f"Task: {task['title']}\nFull Requirements:\n{task['description']}\n\n"
+                f"SSE Plan:\n{json.dumps(plan_data, indent=2)}\n\n"
+                f"REAL SOURCE FILES FROM CODEBASE:\n{real_source_context}\n\n"
+                f"Recent Verified Chat Research:\n{recent_chat_context}\n\n"
+                f"Shared Skills:\n{skills_context}"
+                + retry_block
             ),
-            temperature=0.1,
-            max_tokens=3000,
+            temperature=0.05,
+            max_tokens=8192,
             project_id=project["id"],
             task_id=task_id,
             require_private=require_private,
@@ -252,26 +390,32 @@ async def run_task_pipeline(
                 "permissions": code_payload.get("permissions", []),
                 "written_files": written_files,
             }
+        else:
+            gate_error_feedback = "SE failed to return a valid JSON object with a non-empty 'files' array."
+            gate_report = {"passed": False, "results": [], "failed_summary": gate_error_feedback}
+            continue
 
-        if not run_gates or not project.get("gates"):
+        if not run_gates:
             gate_report = {"passed": True, "results": [], "failed_summary": ""}
             break
 
         db.update_task(task_id, status=TaskStatus.GATE_CHECK, assigned_role=AgentRole.QA)
         await _emit(
             db, emit_cb, "qa", "gate_check",
-            f"Running deterministic lint/typecheck/test/build gates (attempt {attempt})",
+            f"Running real repo lint/typecheck/test gates on {len(written_files)} file(s) (attempt {attempt})",
             project["id"], task_id,
             model_tier="deterministic",
         )
-        gate_report = run_quality_gates(worktree_path, project["gates"])
+        gate_report = run_multi_repo_quality_gates(
+            worktree_path, written_files, project_gates=project.get("gates")
+        )
         checkpoint["gates"] = gate_report
         db.update_task(task_id, last_checkpoint=checkpoint)
         if gate_report["passed"]:
             break
         gate_error_feedback = gate_report["failed_summary"]
 
-    # Capture uncommitted git diff across single repo or multi-repo child repos (strictly NO git commit!)
+    # Capture uncommitted git diff (including brand-new untracked files; strictly NO git commit!)
     diff_info = {"status": "", "diff_stat": "", "diff": ""}
     try:
         diff_info = get_worktree_diff(worktree_path)
@@ -282,23 +426,26 @@ async def run_task_pipeline(
     db.update_task(task_id, status=TaskStatus.QA_VERIFY, assigned_role=AgentRole.QA)
     await _emit(
         db, emit_cb, "qa", "verifying",
-        f"QA verifying validations, tests & acceptance criteria for task #{task_id}",
+        f"QA verifying real gate outputs, diff & acceptance criteria for task #{task_id}",
         project["id"], task_id,
     )
     qa_resp = await router.complete(
         role=AgentRole.QA,
         system_prompt=(
-            "You are a QA Engineer. Verify the diff and gate output against acceptance criteria. "
+            "You are a strict QA Engineer. Verify the actual written diff and real gate results against "
+            "the acceptance criteria. Flag any invented endpoints, stub logic, or failing gates. "
             "Never use em-dash characters. Return concise JSON: "
-            '{"verdict": "pass"|"fail", "notes": "short notes", "missing_tests": []}'
+            '{"verdict": "pass"|"fail", "notes": "short evidence-backed notes", "missing_tests": []}'
         ),
         prompt=(
-            f"Task: {task['title']}\nAcceptance Criteria: {task['acceptance_criteria']}\n"
-            f"Written Files: {written_files}\nGates Passed: {gate_report['passed']}\n"
-            f"Git Status:\n{diff_info['status']}\nDiff:\n{diff_info['diff'][:4000]}"
+            f"Task: {task['title']}\nRequirements:\n{task['description']}\n"
+            f"Written Files: {written_files}\n"
+            f"Quality Gates Passed: {gate_report['passed']}\n"
+            f"Gate Results:\n{json.dumps(gate_report['results'], indent=2)[:2500]}\n"
+            f"Git Status:\n{diff_info['status']}\nDiff:\n{diff_info['diff'][:6000]}"
         ),
         temperature=0.0,
-        max_tokens=600,
+        max_tokens=800,
         project_id=project["id"],
         task_id=task_id,
         require_private=require_private,
@@ -310,25 +457,26 @@ async def run_task_pipeline(
     db.update_task(task_id, status=TaskStatus.TL_REVIEW, assigned_role=AgentRole.TECH_LEAD)
     await _emit(
         db, emit_cb, "tech_lead", "reviewing",
-        f"Tech Lead reviewing diff and codebase patterns for task #{task_id}",
+        f"Tech Lead reviewing diff, gate results & patterns for task #{task_id}",
         project["id"], task_id,
     )
     tl_resp = await router.complete(
         role=AgentRole.TECH_LEAD,
         system_prompt=(
-            "You are a Tech Lead. Review the code diff against AGENTS.md and shared skills. "
-            "Never use em-dash characters. Return concise JSON: "
+            "You are a strict Tech Lead. Review the code diff and real gate outputs against the repo's "
+            "real source code and shared skills. Never use em-dash characters. Return concise JSON: "
             '{"approved": true|false, "review_notes": "short notes", '
             '"learned_skill": {"title": "...", "lesson": "..."} | null}'
         ),
         prompt=(
             f"Project: {project['name']} ({project['primary_stack']})\n"
             f"Task: {task['title']}\nWritten Files: {written_files}\n"
+            f"Researched Source Files: {read_files}\n"
             f"Gates Passed: {gate_report['passed']}\nQA: {json.dumps(qa_data)}\n"
-            f"Diff:\n{diff_info['diff'][:4000]}"
+            f"Diff:\n{diff_info['diff'][:6000]}"
         ),
         temperature=0.1,
-        max_tokens=700,
+        max_tokens=900,
         project_id=project["id"],
         task_id=task_id,
         require_private=require_private,
@@ -348,20 +496,26 @@ async def run_task_pipeline(
         )
         checkpoint["learned_skill"] = learned_entry
 
-    # ---- Stage 6: Ready for Human Review in VS Code (UNCOMMITTED ON BRANCH!) ----
-    final_status = TaskStatus.HUMAN_REVIEW if gate_report["passed"] else TaskStatus.BLOCKED
+    # ---- Stage 6: Ready for Human Review in VS Code (UNCOMMITTED!) or Blocked ----
+    final_status = (
+        TaskStatus.HUMAN_REVIEW
+        if (gate_report["passed"] and bool(written_files))
+        else TaskStatus.BLOCKED
+    )
     updated_task = db.update_task(
         task_id,
         status=final_status,
         assigned_role=AgentRole.HUMAN if final_status == TaskStatus.HUMAN_REVIEW else AgentRole.TECH_LEAD,
         last_checkpoint=checkpoint,
     )
+    gates_passed_count = sum(1 for g in gate_report["results"] if g["passed"])
+    gates_total = len(gate_report["results"])
     await _emit(
         db, emit_cb, "tech_lead", final_status.value,
         (
-            f"Task #{task_id} ready for your review in VS Code (uncommitted on branch {task.get('branch_name') or 'local'})"
+            f"Task #{task_id} ready for review ({len(written_files)} files, {gates_passed_count}/{gates_total} gates passed, uncommitted)"
             if final_status == TaskStatus.HUMAN_REVIEW
-            else f"Task #{task_id} blocked after gate retries; Tech Lead review needed"
+            else f"Task #{task_id} BLOCKED ({gates_passed_count}/{gates_total} gates passed) - check gate errors"
         ),
         project["id"], task_id,
         model_tier=tl_resp["tier"],
@@ -369,6 +523,7 @@ async def run_task_pipeline(
 
     return {
         "task": updated_task,
+        "researched_files": read_files,
         "written_files": written_files,
         "gates": gate_report,
         "qa": qa_data,

@@ -175,3 +175,32 @@ def test_agentic_chatbot_uses_real_code_and_sql_tools(
     assert "two spaces" in body["assistant_message"]["content"]
     assert len(body["tool_trace"]) == 3
     assert [t["tool"] for t in body["tool_trace"]] == ["search_code", "read_file", "run_readonly_sql"]
+
+
+def test_real_source_context_collector_and_untracked_diff(agentic_env) -> None:
+    from app.engine.pipeline import _collect_real_source_context
+    from app.engine.worktree import get_worktree_diff
+    import subprocess
+
+    _client, _db, _router, ws_root, _sample_db, _kdir = agentic_env
+    # Make backend a real Git repo and add a brand-new untracked file
+    backend_dir = ws_root / "backend"
+    subprocess.run(["git", "init", "-b", "main"], cwd=str(backend_dir), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=str(backend_dir), check=True)
+    subprocess.run(["git", "config", "user.email", "t@crass.local"], cwd=str(backend_dir), check=True)
+    subprocess.run(["git", "add", "package.json"], cwd=str(backend_dir), check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=str(backend_dir), check=True, capture_output=True)
+    (backend_dir / "src" / "new_script.ts").write_text("export const x = 42;\n", encoding="utf-8")
+
+    # 1. Collector must automatically read real files mentioned in task text
+    ctx, read_files = _collect_real_source_context(
+        ws_root, "Inspect backend/src/routes/ and frontend/src/services/centerService.ts"
+    )
+    assert "backend/src/routes/v2Centers.ts" in read_files
+    assert "frontend/src/services/centerService.ts" in read_files
+    assert "/v2/centers" in ctx
+
+    # 2. Multi-repo diff MUST include newly created untracked files!
+    diff = get_worktree_diff(ws_root)
+    assert "new_script.ts" in diff["diff"]
+    assert "+export const x = 42;" in diff["diff"]

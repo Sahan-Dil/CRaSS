@@ -260,10 +260,23 @@ async def handle_project_chat(
             emit_cb=emit_cb,
         )
         task_out = run_res["task"]
+        gate_results = (run_res.get("gates") or {}).get("results") or []
+        gate_lines = (
+            ", ".join(
+                f"{g['name']}={'PASS' if g['passed'] else 'FAIL'}" for g in gate_results
+            )
+            or "none"
+        )
+        qa_notes = (run_res.get("qa") or {}).get("notes", "")
+        tl_notes = (run_res.get("tech_lead") or {}).get("review_notes", "")
+        researched = run_res.get("researched_files") or []
         reply_text = (
             f"Task #{task_out['id']} finished pipeline with status: {task_out['status']}.\n"
-            f"Branch: {task_out.get('branch_name') or 'local'} (uncommitted for your VS Code review)\n"
-            f"Files touched: {', '.join(run_res['written_files']) or 'none'}\n"
+            f"Source files researched ({len(researched)}): {', '.join(researched[:8]) or 'none'}\n"
+            f"Files written (uncommitted): {', '.join(run_res['written_files']) or 'none'}\n"
+            f"Quality Gates: {gate_lines}\n"
+            f"QA: {qa_notes[:220]}\n"
+            f"Tech Lead: {tl_notes[:220]}\n"
             f"VS Code Link: {task_out.get('vscode_uri') or project['vscode_uri']}"
         ).replace("\u2014", "-")
         bot_msg = db.add_chat_message(

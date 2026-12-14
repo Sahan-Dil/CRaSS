@@ -108,26 +108,52 @@ def _child_git_repos(root: Path) -> list[Path]:
     return repos
 
 
+def _render_untracked_diffs(repo: Path, status_text: str, prefix: str = "") -> str:
+    """Renders newly created untracked (??) files as unified + diffs so UI Diff viewer shows them."""
+    chunks: list[str] = []
+    for line in status_text.splitlines():
+        if not line.startswith("?? "):
+            continue
+        rel = line[3:].strip().strip('"')
+        fp = repo / rel
+        if not fp.exists() or not fp.is_file():
+            continue
+        if fp.name.startswith(".env") and fp.name != ".env.example":
+            continue
+        try:
+            if fp.stat().st_size > 20_000:
+                continue
+            content = fp.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            continue
+        display_rel = f"{prefix}{rel}"
+        added = "\n".join(f"+{ln}" for ln in content.splitlines())
+        chunks.append(f"diff --git a/{display_rel} b/{display_rel}\nnew file\n--- /dev/null\n+++ b/{display_rel}\n{added}")
+    return "\n\n".join(chunks)
+
+
 def get_worktree_diff(worktree_path: Path) -> dict[str, Any]:
     if not worktree_path.exists():
         raise WorktreeError(f"Worktree does not exist: {worktree_path}")
 
     if is_git_repo(worktree_path):
-        status = _run_git(worktree_path, ["status", "--short"])
+        status = _run_git(worktree_path, ["status", "--short", "-uall"])
         diff_stat = _run_git(worktree_path, ["diff", "--stat"])
         diff_text = _run_git(worktree_path, ["diff"])
+        untracked = _render_untracked_diffs(worktree_path, status)
+        combined = "\n\n".join(p for p in (diff_text, untracked) if p)
         return {
             "status": status,
             "diff_stat": diff_stat,
-            "diff": diff_text[:50000],
+            "diff": combined[:50000],
         }
 
-    # Multi-repo workspace root: aggregate uncommitted status & diffs across all child Git repos
+    # Multi-repo workspace root: aggregate tracked AND untracked diffs across all child Git repos
     statuses: list[str] = []
     stats: list[str] = []
     diffs: list[str] = []
     for repo in _child_git_repos(worktree_path):
-        st = _run_git(repo, ["status", "--short"])
+        st = _run_git(repo, ["status", "--short", "-uall"])
         if not st:
             continue
         statuses.append(f"[{repo.name}]\n{st}")
@@ -135,8 +161,10 @@ def get_worktree_diff(worktree_path: Path) -> dict[str, Any]:
         if ds:
             stats.append(f"[{repo.name}]\n{ds}")
         df = _run_git(repo, ["diff"])
-        if df:
-            diffs.append(f"=== {repo.name} ===\n{df}")
+        ut = _render_untracked_diffs(repo, st, prefix=f"{repo.name}/")
+        part = "\n\n".join(p for p in (df, ut) if p)
+        if part:
+            diffs.append(f"=== {repo.name} ===\n{part}")
 
     return {
         "status": "\n".join(statuses),
