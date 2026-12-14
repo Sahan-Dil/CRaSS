@@ -116,6 +116,25 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 );
 
 CREATE INDEX IF NOT EXISTS idx_chat_project ON chat_messages(project_id, id);
+
+CREATE TABLE IF NOT EXISTS file_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL,
+    task_id INTEGER NOT NULL,
+    repo_name TEXT NOT NULL DEFAULT '.',
+    rel_path TEXT NOT NULL,
+    abs_path TEXT NOT NULL,
+    existed_before INTEGER NOT NULL DEFAULT 0,
+    original_content TEXT NULL,
+    rolled_back INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    rolled_back_at TEXT NULL,
+    UNIQUE(task_id, abs_path),
+    FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+    FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_snapshots_task ON file_snapshots(task_id);
 """
 
 
@@ -747,3 +766,57 @@ class OfficeDB:
                 (project_id, limit),
             ).fetchall()
             return [self._row_to_chat(r) for r in reversed(rows)]
+
+    # ---- Surgical File Snapshots for Safe Multi-Repo Undo / Rollback ----
+
+    def record_file_snapshot(
+        self,
+        project_id: int,
+        task_id: int,
+        repo_name: str,
+        rel_path: str,
+        abs_path: str,
+        existed_before: bool,
+        original_content: Optional[str],
+    ) -> None:
+        """
+        Records a file's original pre-task state the FIRST time a task touches it.
+        If the same task edits the same file multiple times (e.g. gate retries),
+        the original pre-task snapshot is preserved untouched!
+        """
+        now = utc_now()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO file_snapshots (
+                    project_id, task_id, repo_name, rel_path, abs_path,
+                    existed_before, original_content, rolled_back, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
+                """,
+                (
+                    project_id,
+                    task_id,
+                    repo_name,
+                    rel_path,
+                    abs_path,
+                    1 if existed_before else 0,
+                    original_content,
+                    now,
+                ),
+            )
+
+    def list_task_snapshots(self, task_id: int) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM file_snapshots WHERE task_id = ? ORDER BY id ASC",
+                (task_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def mark_task_snapshots_rolled_back(self, task_id: int) -> None:
+        now = utc_now()
+        with self.connect() as conn:
+            conn.execute(
+                "UPDATE file_snapshots SET rolled_back = 1, rolled_back_at = ? WHERE task_id = ?",
+                (now, task_id),
+            )

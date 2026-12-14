@@ -51,6 +51,7 @@ from app.engine.github_ops import (
 )
 from app.engine.indexer import index_workspace_codebase
 from app.engine.pipeline import approve_task_and_update_handbook, run_task_pipeline
+from app.engine.rollback import rollback_task_changes
 from app.engine.scanner import scaffold_project_docs, scan_project
 from app.engine.skills import append_learned_skill, list_skills, read_skill
 from app.engine.workspace import (
@@ -743,6 +744,34 @@ async def commit_task(task_id: int, payload: TaskCommitRequest) -> dict[str, Any
     )
     await hub.broadcast({"type": "agent_event", "event": event})
     return committed
+
+
+@app.get("/api/tasks/{task_id}/snapshots")
+async def get_task_snapshots(task_id: int) -> list[dict[str, Any]]:
+    if not get_db().get_task(task_id):
+        raise HTTPException(status_code=404, detail="Task not found")
+    return [
+        {
+            "id": s["id"],
+            "repo_name": s["repo_name"],
+            "rel_path": s["rel_path"],
+            "existed_before": bool(s["existed_before"]),
+            "rolled_back": bool(s["rolled_back"]),
+            "created_at": s["created_at"],
+        }
+        for s in get_db().list_task_snapshots(task_id)
+    ]
+
+
+@app.post("/api/tasks/{task_id}/rollback")
+async def rollback_task(task_id: int) -> dict[str, Any]:
+    """Surgically undoes ONLY files created or edited by this task across all child repos."""
+    if not get_db().get_task(task_id):
+        raise HTTPException(status_code=404, detail="Task not found")
+    result = rollback_task_changes(get_db(), task_id)
+    if result.get("event"):
+        await hub.broadcast({"type": "agent_event", "event": result["event"]})
+    return result
 
 
 @app.post("/api/tasks/{task_id}/worktree", response_model=TaskOut)

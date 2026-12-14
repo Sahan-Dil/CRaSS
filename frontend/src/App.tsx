@@ -170,6 +170,16 @@ export function App() {
     }
   };
 
+  const handleRollbackTask = async (taskId: number) => {
+    try {
+      const res = await api.rollbackTask(taskId);
+      await Promise.all([refreshProjectData(selectedProjectId), refreshCore()]);
+      notify(res.message);
+    } catch (err) {
+      notify(String(err), true);
+    }
+  };
+
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-slate-950 text-slate-100">
       <Sidebar
@@ -194,6 +204,7 @@ export function App() {
         showRightPanel={showRightPanel}
         onToggleRightPanel={() => setShowRightPanel((s) => !s)}
         onSend={handleSendChat}
+        onRollbackTask={handleRollbackTask}
       />
 
       {showRightPanel && (

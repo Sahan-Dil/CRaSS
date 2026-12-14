@@ -8,6 +8,7 @@ import {
   MessageCircleWarning,
   Play,
   Plus,
+  RotateCcw,
 } from "lucide-react";
 import { api } from "../api";
 import type { Project, TaskItem } from "../types";
@@ -131,6 +132,26 @@ export function TasksPanel({ project, tasks, onRefresh, onNotify }: TasksPanelPr
       setCommitMap((m) => ({ ...m, [taskId]: "" }));
       await onRefresh();
       onNotify(`Committed ${res.commit_hash} on ${res.branch}.`);
+    } catch (err) {
+      onNotify(String(err), true);
+    } finally {
+      setBusyTaskId(null);
+    }
+  };
+
+  const handleRollback = async (taskId: number) => {
+    if (
+      !window.confirm(
+        `Undo / Rollback ONLY files touched by Task #${taskId}? Your other uncommitted work across all repos stays untouched.`
+      )
+    ) {
+      return;
+    }
+    setBusyTaskId(taskId);
+    try {
+      const res = await api.rollbackTask(taskId);
+      await onRefresh();
+      onNotify(res.message);
     } catch (err) {
       onNotify(String(err), true);
     } finally {
@@ -267,6 +288,17 @@ export function TasksPanel({ project, tasks, onRefresh, onNotify }: TasksPanelPr
                     className="flex items-center gap-1 rounded bg-emerald-600/90 px-2 py-1 text-[11px] font-medium text-white hover:bg-emerald-500"
                   >
                     <CheckCircle2 className="h-3 w-3" /> Approve + Handbook
+                  </button>
+                )}
+
+                {t.worktree_path && (
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => handleRollback(t.id)}
+                    className="flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/15 px-2 py-1 text-[11px] text-rose-200 hover:bg-rose-500/25 disabled:opacity-40"
+                  >
+                    <RotateCcw className="h-3 w-3" /> Undo
                   </button>
                 )}
               </div>

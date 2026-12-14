@@ -9,6 +9,7 @@ from app.db.schemas import AgentRole, TaskStatus
 from app.engine.gates import run_multi_repo_quality_gates
 from app.engine.handbook import update_project_handbook
 from app.engine.indexer import load_workspace_knowledge
+from app.engine.rollback import snapshot_before_write
 from app.engine.skills import append_learned_skill, load_context_skills
 from app.engine.tools import (
     SKIP_DIRS,
@@ -171,13 +172,21 @@ def _collect_real_source_context(
     return "\n\n".join(blocks), read_rel_paths
 
 
-def _apply_file_edits(worktree_path: Path, files: list[dict[str, Any]]) -> list[str]:
-    """Safely writes generated files inside the task worktree ONLY (never commits)."""
+def _apply_file_edits(
+    worktree_path: Path,
+    files: list[dict[str, Any]],
+    db: Optional[OfficeDB] = None,
+    project_id: Optional[int] = None,
+    task_id: Optional[int] = None,
+) -> list[str]:
+    """Safely snapshots and writes generated files inside the task worktree ONLY (never commits)."""
     written: list[str] = []
     for item in files:
         rel = str(item.get("path", "")).strip().lstrip("/\\")
         if not rel or ".." in Path(rel).parts:
             continue
+        if db is not None and project_id is not None and task_id is not None:
+            snapshot_before_write(db, project_id, task_id, worktree_path, rel)
         res = tool_write_file(worktree_path, rel, str(item.get("content", "")))
         if res.get("written"):
             written.append(res["path"])
@@ -267,7 +276,9 @@ async def _run_agentic_se_attempt(
 
         # Legacy / batch file-list shortcut support
         if isinstance(parsed.get("files"), list) and parsed["files"]:
-            newly = _apply_file_edits(worktree_path, parsed["files"])
+            newly = _apply_file_edits(
+                worktree_path, parsed["files"], db=db, project_id=project_id, task_id=task_id
+            )
             for f in newly:
                 if f not in written_files:
                     written_files.append(f)
@@ -322,6 +333,7 @@ async def _run_agentic_se_attempt(
             p = str(args.get("path") or "")
             c = str(args.get("content") or "")
             await _emit(db, emit_cb, builder_role.value, "writing_file", f"Writing {p}", project_id, task_id, file_path=p, model_tier="tool")
+            snapshot_before_write(db, project_id, task_id, worktree_path, p)
             out = tool_write_file(worktree_path, path=p, content=c)
             if out.get("written") and out["path"] not in written_files:
                 written_files.append(out["path"])
@@ -330,6 +342,7 @@ async def _run_agentic_se_attempt(
             t = str(args.get("target_text") or "")
             r = str(args.get("replacement_text") or "")
             await _emit(db, emit_cb, builder_role.value, "editing_file", f"Editing {p}", project_id, task_id, file_path=p, model_tier="tool")
+            snapshot_before_write(db, project_id, task_id, worktree_path, p)
             out = tool_edit_file(worktree_path, path=p, target_text=t, replacement_text=r)
             if out.get("edited") and out["path"] not in written_files:
                 written_files.append(out["path"])
@@ -736,6 +749,7 @@ def approve_task_and_update_handbook(
     target_dir = Path(task["worktree_path"]) if task["worktree_path"] else Path(project["path"])
     se_meta = (task.get("last_checkpoint") or {}).get("se_metadata") or {}
 
+    snapshot_before_write(db, project["id"], task["id"], target_dir, project["handbook_path"])
     hb_result = update_project_handbook(
         project_path=target_dir,
         task_id=task["id"],

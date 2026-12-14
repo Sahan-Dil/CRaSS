@@ -7,6 +7,7 @@ import {
   MessageSquare,
   PanelRight,
   Rocket,
+  RotateCcw,
   Send,
   User,
 } from "lucide-react";
@@ -24,6 +25,7 @@ interface ChatPanelProps {
     rawLogs: string,
     requirePrivate: boolean
   ) => Promise<void>;
+  onRollbackTask: (taskId: number) => Promise<void>;
 }
 
 export function ChatPanel({
@@ -33,11 +35,14 @@ export function ChatPanel({
   showRightPanel,
   onToggleRightPanel,
   onSend,
+  onRollbackTask,
 }: ChatPanelProps) {
   const [input, setInput] = useState("");
   const [rawLogs, setRawLogs] = useState("");
   const [mode, setMode] = useState<"chat" | "debug" | "assign_task">("chat");
   const [requirePrivate, setRequirePrivate] = useState(false);
+  const [rollingBackId, setRollingBackId] = useState<number | null>(null);
+  const [rolledBackIds, setRolledBackIds] = useState<Record<number, boolean>>({});
   const bottomRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -158,6 +163,45 @@ export function ChatPanel({
                 <pre className="whitespace-pre-wrap font-sans text-[13px]">
                   {m.content}
                 </pre>
+                {!isUser && typeof m.metadata?.task_id === "number" && (
+                  <div className="mt-2 flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={
+                        rollingBackId === Number(m.metadata.task_id) ||
+                        Boolean(rolledBackIds[Number(m.metadata.task_id)])
+                      }
+                      onClick={async () => {
+                        const tid = Number(m.metadata.task_id);
+                        const files = Array.isArray(m.metadata?.written_files)
+                          ? (m.metadata.written_files as string[]).join("\n- ")
+                          : "files modified by this task";
+                        if (
+                          !window.confirm(
+                            `Undo / Rollback ONLY Task #${tid} changes?\n\nFiles to revert/remove:\n- ${files}\n\nYour other uncommitted files across all repos will NOT be touched.`
+                          )
+                        ) {
+                          return;
+                        }
+                        setRollingBackId(tid);
+                        try {
+                          await onRollbackTask(tid);
+                          setRolledBackIds((prev) => ({ ...prev, [tid]: true }));
+                        } finally {
+                          setRollingBackId(null);
+                        }
+                      }}
+                      className="flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-500/25 disabled:opacity-50"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      {rolledBackIds[Number(m.metadata.task_id)]
+                        ? `Task #${m.metadata.task_id} Rolled Back`
+                        : rollingBackId === Number(m.metadata.task_id)
+                          ? "Rolling back..."
+                          : `Undo / Rollback Task #${m.metadata.task_id}`}
+                    </button>
+                  </div>
+                )}
                 {Array.isArray(m.metadata?.tool_trace) &&
                   (m.metadata.tool_trace as Array<{ step: number; tool: string; args: Record<string, unknown> }>).length > 0 && (
                     <details className="mt-2 rounded-lg border border-slate-800 bg-slate-950/70 px-2.5 py-1.5 text-[11px] text-slate-400">

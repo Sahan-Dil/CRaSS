@@ -104,6 +104,18 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ message }),
     }),
+  rollbackTask: (taskId: number) =>
+    req<{
+      task_id: number;
+      rolled_back: boolean;
+      already_rolled_back: boolean;
+      message: string;
+      restored: string[];
+      deleted: string[];
+      repos_affected: string[];
+    }>(`/api/tasks/${taskId}/rollback`, {
+      method: "POST",
+    }),
   sendLeadFeedback: (projectId: number, task_id: number, content: string, auto_rework = false) =>
     req<Record<string, unknown>>(`/api/projects/${projectId}/lead-feedback`, {
       method: "POST",

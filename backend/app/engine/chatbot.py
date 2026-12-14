@@ -345,7 +345,12 @@ async def handle_project_chat(
             role="tech_lead",
             mode="assign_task",
             content=reply_text,
-            metadata={"task_id": task_out["id"], "pipeline": run_res},
+            metadata={
+                "task_id": task_out["id"],
+                "written_files": run_res["written_files"],
+                "rollback_available": bool(run_res["written_files"]),
+                "pipeline": run_res,
+            },
         )
         return {"user_message": user_msg, "assistant_message": bot_msg, "pipeline": run_res}
 
