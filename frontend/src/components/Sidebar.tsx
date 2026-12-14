@@ -1,14 +1,13 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import {
   FolderGit2,
-  FolderOpen,
-  Layers,
   Plus,
   RefreshCw,
   ScanSearch,
   ShieldCheck,
   Sparkles,
   Star,
+  Trash2,
   Zap,
 } from "lucide-react";
 import type { Project, ProviderStatusResponse, RouterSettings, WorkspaceState } from "../types";
@@ -18,9 +17,9 @@ interface SidebarProps {
   selectedProjectId: number | null;
   providerStatus: ProviderStatusResponse | null;
   onSelectProject: (id: number) => void;
-  onChangeWorkspace: (rootPath: string) => Promise<void>;
-  onIndexWorkspace: () => Promise<void>;
-  onCreateProject: (name: string, description: string) => Promise<void>;
+  onIndexProject: (projectId: number) => Promise<void>;
+  onCreateProject: (name: string, rootPath: string, description: string) => Promise<void>;
+  onDeleteProject: (projectId: number) => Promise<void>;
   onToggleSetting: (patch: Partial<RouterSettings>) => Promise<void>;
   onRefresh: () => void;
 }
@@ -30,66 +29,63 @@ export function Sidebar({
   selectedProjectId,
   providerStatus,
   onSelectProject,
-  onChangeWorkspace,
-  onIndexWorkspace,
+  onIndexProject,
   onCreateProject,
+  onDeleteProject,
   onToggleSetting,
   onRefresh,
 }: SidebarProps) {
-  const [wsInput, setWsInput] = useState(workspace?.workspace_root || "D:/Projects");
   const [showNewForm, setShowNewForm] = useState(false);
-  const [showRepos, setShowRepos] = useState(false);
   const [newName, setNewName] = useState("");
+  const [newRoot, setNewRoot] = useState("");
   const [newDesc, setNewDesc] = useState("");
   const [busy, setBusy] = useState(false);
   const [indexing, setIndexing] = useState(false);
 
-  useEffect(() => {
-    if (workspace?.workspace_root) {
-      setWsInput(workspace.workspace_root);
-    }
-  }, [workspace?.workspace_root]);
-
+  const projects = workspace?.registered_projects || [];
+  const activeProject = projects.find((p) => p.id === selectedProjectId) || null;
   const rt = providerStatus?.runtime_settings;
   const daily = providerStatus?.daily_usage;
   const providers = providerStatus?.providers || [];
   const agyProv = providers.find((p) => p.id === "antigravity_pro");
   const claudeProv = providers.find((p) => p.id === "claude_code_pro");
   const freeReady = providers.filter((p) => p.tier === "free" && p.configured).length;
-  const workspaceRepos = workspace?.directories || [];
 
-  const handleWsSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!wsInput.trim()) return;
-    setBusy(true);
-    try {
-      await onChangeWorkspace(wsInput.trim());
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleIndex = async () => {
-    setIndexing(true);
-    try {
-      await onIndexWorkspace();
-    } finally {
-      setIndexing(false);
-    }
+  const openNewForm = () => {
+    setNewRoot(activeProject?.path || workspace?.workspace_root || "D:/Projects");
+    setShowNewForm((s) => !s);
   };
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newName.trim()) return;
+    if (!newName.trim() || !newRoot.trim()) return;
     setBusy(true);
     try {
-      await onCreateProject(newName.trim(), newDesc.trim());
+      await onCreateProject(newName.trim(), newRoot.trim(), newDesc.trim());
       setNewName("");
       setNewDesc("");
       setShowNewForm(false);
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleIndex = async () => {
+    if (!selectedProjectId) return;
+    setIndexing(true);
+    try {
+      await onIndexProject(selectedProjectId);
+    } finally {
+      setIndexing(false);
+    }
+  };
+
+  const handleDelete = async (e: React.MouseEvent, p: Project) => {
+    e.stopPropagation();
+    if (!window.confirm(`Delete project "${p.name}" from CRaSS? (Your local files on disk will NOT be touched.)`)) {
+      return;
+    }
+    await onDeleteProject(p.id);
   };
 
   return (
@@ -102,84 +98,27 @@ export function Sidebar({
           </div>
           <div>
             <h1 className="text-sm font-semibold text-white">CRaSS Office</h1>
-            <p className="text-[11px] text-slate-400">Unified Workspace & Debugger</p>
+            <p className="text-[11px] text-slate-400">Multi-Repo Dev & Live Debug</p>
           </div>
         </div>
         <button
           onClick={onRefresh}
-          title="Refresh workspace"
+          title="Refresh"
           className="rounded-md p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white"
         >
           <RefreshCw className="h-4 w-4" />
         </button>
       </div>
 
-      {/* Unified Workspace Root + Scan & Learn Button */}
-      <div className="border-b border-slate-800 p-3">
-        <label className="mb-1.5 flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wider text-slate-400">
-          <FolderOpen className="h-3.5 w-3.5" /> Workspace Root (All Repos)
-        </label>
-        <form onSubmit={handleWsSubmit} className="flex gap-1.5">
-          <input
-            value={wsInput}
-            onChange={(e) => setWsInput(e.target.value)}
-            placeholder="D:/Projects/MyWorkspace"
-            className="w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 focus:border-indigo-500 focus:outline-none"
-          />
-          <button
-            type="submit"
-            disabled={busy}
-            className="rounded-md bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50"
-          >
-            Set
-          </button>
-        </form>
-
-        <button
-          type="button"
-          disabled={indexing}
-          onClick={handleIndex}
-          className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-md border border-indigo-500/40 bg-indigo-600/20 py-1.5 text-xs font-medium text-indigo-200 hover:bg-indigo-600/35 disabled:opacity-50"
-        >
-          <ScanSearch className="h-3.5 w-3.5" />
-          {indexing ? "Scanning repos & collecting skills..." : "Scan & Learn Codebase"}
-        </button>
-
-        {/* Compact view of repos inside this ONE unified workspace */}
-        <button
-          type="button"
-          onClick={() => setShowRepos((s) => !s)}
-          className="mt-2 flex w-full items-center justify-between text-[11px] text-slate-400 hover:text-slate-200"
-        >
-          <span className="flex items-center gap-1">
-            <Layers className="h-3 w-3 text-sky-400" />
-            Codebase folders in root ({workspaceRepos.length})
-          </span>
-          <span>{showRepos ? "Hide" : "Show"}</span>
-        </button>
-
-        {showRepos && (
-          <div className="mt-1.5 max-h-32 space-y-0.5 overflow-y-auto rounded-md border border-slate-800 bg-slate-950 p-2 text-[11px] text-slate-400">
-            {workspaceRepos.map((r) => (
-              <div key={r.path} className="flex items-center justify-between truncate">
-                <span className="truncate text-slate-300">{r.name}</span>
-                <span className="ml-2 text-[10px] text-slate-500">
-                  {r.is_git_repo ? "git" : "dir"}
-                </span>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-
-      {/* Logical Projects (Default + Recordroom, Membership, etc. - all on same workspace) */}
+      {/* Projects List + Per-Project Root Creation & Deletion */}
       <div className="flex-1 overflow-y-auto p-3">
         <div className="mb-2 flex items-center justify-between">
           <span className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
-            Projects ({workspace?.registered_projects.length || 0})
+            Projects ({projects.length})
           </span>
           <button
-            onClick={() => setShowNewForm((s) => !s)}
+            type="button"
+            onClick={openNewForm}
             className="flex items-center gap-1 rounded-md bg-indigo-600/90 px-2 py-1 text-[11px] font-medium text-white hover:bg-indigo-500"
           >
             <Plus className="h-3 w-3" /> New Project
@@ -199,13 +138,20 @@ export function Sidebar({
               required
             />
             <input
+              value={newRoot}
+              onChange={(e) => setNewRoot(e.target.value)}
+              placeholder="Root folder path (e.g. D:/Projects/MyApp)"
+              className="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-xs text-slate-200 focus:border-indigo-500 focus:outline-none"
+              required
+            />
+            <input
               value={newDesc}
               onChange={(e) => setNewDesc(e.target.value)}
               placeholder="Short scope (optional)"
               className="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-xs text-slate-200 focus:border-indigo-500 focus:outline-none"
             />
             <p className="text-[10px] text-slate-400">
-              Shares the same workspace codebase (backend/frontend/mobile). No repo created.
+              Auto-scans and caches context for this root (all repos inside). Never runs git init.
             </p>
             <div className="flex justify-end gap-1.5">
               <button
@@ -220,20 +166,25 @@ export function Sidebar({
                 disabled={busy}
                 className="rounded bg-indigo-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
               >
-                Create
+                {busy ? "Scanning..." : "Create"}
               </button>
             </div>
           </form>
         )}
 
         <div className="space-y-1">
-          {(workspace?.registered_projects || []).map((p: Project) => {
+          {projects.map((p: Project) => {
             const active = p.id === selectedProjectId;
             return (
-              <button
+              <div
                 key={p.id}
                 onClick={() => onSelectProject(p.id)}
-                className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left transition ${
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") onSelectProject(p.id);
+                }}
+                className={`group flex w-full cursor-pointer items-center justify-between rounded-lg px-2.5 py-2 text-left transition ${
                   active
                     ? "bg-indigo-600/20 text-white ring-1 ring-indigo-500/50"
                     : "text-slate-300 hover:bg-slate-800/70"
@@ -250,14 +201,43 @@ export function Sidebar({
                   </div>
                   <div className="mt-0.5 truncate text-[10px] text-slate-400">
                     {p.is_default
-                      ? "Master context of ALL projects & live issues"
-                      : p.description || "Shared workspace module"}
+                      ? "All projects master context"
+                      : p.description || p.path}
                   </div>
                 </div>
-              </button>
+
+                {!p.is_default && (
+                  <button
+                    type="button"
+                    title={`Delete ${p.name}`}
+                    onClick={(e) => void handleDelete(e, p)}
+                    className="ml-1.5 shrink-0 rounded p-1 text-slate-500 opacity-0 transition hover:bg-rose-500/20 hover:text-rose-300 group-hover:opacity-100"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
             );
           })}
         </div>
+
+        {/* Active Project Context Refresh Button */}
+        {activeProject && (
+          <div className="mt-4 rounded-lg border border-slate-800 bg-slate-950/70 p-2.5">
+            <p className="truncate text-[10px] text-slate-400" title={activeProject.path}>
+              Root: <span className="text-slate-200">{activeProject.path}</span>
+            </p>
+            <button
+              type="button"
+              disabled={indexing}
+              onClick={handleIndex}
+              className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-md border border-indigo-500/40 bg-indigo-600/20 py-1.5 text-xs font-medium text-indigo-200 hover:bg-indigo-600/35 disabled:opacity-50"
+            >
+              <ScanSearch className="h-3.5 w-3.5" />
+              {indexing ? "Scanning root codebase..." : "Scan & Refresh Root Context"}
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Subscription Packages & Free Pool Toggles */}

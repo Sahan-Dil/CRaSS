@@ -116,11 +116,24 @@ def test_deep_workspace_indexer_and_default_master_project(agentic_env) -> None:
 
     # Default Project stays pinned first and rolls up context across Recordroom & Membership
     ws = client.get("/api/workspace").json()
-    assert ws["registered_projects"][0]["is_default"] is True
-    assert ws["registered_projects"][0]["name"] == "All Projects (Default)"
+    default_proj = ws["registered_projects"][0]
+    assert default_proj["is_default"] is True
+    assert default_proj["name"] == "All Projects (Default)"
     summary = test_db.get_all_projects_context_summary()
     assert "Recordroom" in summary
     assert "Membership" in summary
+
+    # Per-project root indexing works
+    idx_p = client.post(f"/api/projects/{r1.json()['id']}/index")
+    assert idx_p.status_code == 200
+    assert idx_p.json()["repos_count"] == 3
+
+    # Default project cannot be deleted; normal project deletes cleanly
+    del_default = client.delete(f"/api/projects/{default_proj['id']}")
+    assert del_default.status_code == 400
+    del_ok = client.delete(f"/api/projects/{r2.json()['id']}")
+    assert del_ok.status_code == 200
+    assert del_ok.json()["deleted"] is True
 
 
 def test_agentic_chatbot_uses_real_code_and_sql_tools(

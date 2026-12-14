@@ -102,32 +102,32 @@ export function App() {
   const selectedProject =
     workspace?.registered_projects.find((p) => p.id === selectedProjectId) || null;
 
-  const handleChangeWorkspace = async (rootPath: string) => {
+  const handleIndexProject = async (projectId: number) => {
     try {
-      await api.selectWorkspace(rootPath);
+      const res = await api.indexProject(projectId);
       await refreshCore();
-      notify(`Workspace root set to ${rootPath}`);
+      notify(`Scanned ${res.repos_count} repo(s) and updated cached context for this root.`);
     } catch (err) {
       notify(String(err), true);
     }
   };
 
-  const handleIndexWorkspace = async () => {
+  const handleCreateProject = async (name: string, rootPath: string, description: string) => {
     try {
-      const res = await api.indexWorkspace();
-      await refreshCore();
-      notify(`Indexed ${res.repos_count} repos and updated workspace knowledge & skills.`);
-    } catch (err) {
-      notify(String(err), true);
-    }
-  };
-
-  const handleCreateProject = async (name: string, description: string) => {
-    try {
-      const created = await api.createWorkspaceProject(name, description);
+      const created = await api.createWorkspaceProject(name, rootPath, description);
       await refreshCore();
       setSelectedProjectId(created.id);
-      notify(`Created logical project '${created.name}' on shared workspace.`);
+      notify(`Created project '${created.name}' and scanned its root context.`);
+    } catch (err) {
+      notify(String(err), true);
+    }
+  };
+
+  const handleDeleteProject = async (projectId: number) => {
+    try {
+      await api.deleteProject(projectId);
+      await refreshCore();
+      notify("Project deleted from CRaSS (local files untouched).");
     } catch (err) {
       notify(String(err), true);
     }
@@ -176,9 +176,9 @@ export function App() {
         selectedProjectId={selectedProjectId}
         providerStatus={providerStatus}
         onSelectProject={setSelectedProjectId}
-        onChangeWorkspace={handleChangeWorkspace}
-        onIndexWorkspace={handleIndexWorkspace}
+        onIndexProject={handleIndexProject}
         onCreateProject={handleCreateProject}
+        onDeleteProject={handleDeleteProject}
         onToggleSetting={handleToggleSetting}
         onRefresh={() => {
           void refreshCore();

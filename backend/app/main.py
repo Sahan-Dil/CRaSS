@@ -276,10 +276,20 @@ async def workspace_create_project(payload: WorkspaceProjectCreateRequest) -> di
         is_default=False,
         description=created["description"],
     )
+    # Auto-index this project's root folder so context is immediately ready for live debugging
+    try:
+        index_workspace_codebase(
+            workspace_root=Path(project["path"]),
+            templates_dir=settings.resolved_templates_dir(),
+            knowledge_dir=settings.resolved_knowledge_dir(),
+            skills_dir=settings.resolved_skills_dir(),
+        )
+    except Exception:
+        pass
     event = get_db().record_event(
         role="sse",
         status="project_created",
-        message=f"Created logical project '{project['name']}' on shared workspace",
+        message=f"Created project '{project['name']}' at {project['path']}",
         project_id=project["id"],
         model_tier="deterministic",
     )
@@ -482,8 +492,56 @@ async def scaffold_docs(project_id: int, force: bool = False) -> dict[str, Any]:
     return {"project_id": project_id, "created": created}
 
 
+@app.post("/api/projects/{project_id}/index")
+async def index_project_root(project_id: int) -> dict[str, Any]:
+    """Deep-scans the selected project's root folder and saves persistent knowledge for that root."""
+    project = get_db().get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    root_path = Path(project["path"]).resolve()
+    if not root_path.exists() or not root_path.is_dir():
+        raise HTTPException(status_code=400, detail=f"Project root folder not found: {root_path}")
+
+    result = index_workspace_codebase(
+        workspace_root=root_path,
+        templates_dir=settings.resolved_templates_dir(),
+        knowledge_dir=settings.resolved_knowledge_dir(),
+        skills_dir=settings.resolved_skills_dir(),
+    )
+    all_tools: list[str] = []
+    for r in result["repos"]:
+        for t in r["tools"]:
+            if t not in all_tools:
+                all_tools.append(t)
+    get_db().upsert_project(
+        name=project["name"],
+        path=str(root_path),
+        primary_stack="multi-repo" if result["repos_count"] > 1 else project["primary_stack"],
+        detected_tools=all_tools[:8] or project["detected_tools"],
+        package_manager=project["package_manager"],
+        gates=project["gates"],
+        default_branch=project["default_branch"],
+        is_default=bool(project.get("is_default")),
+        description=project.get("description") or "",
+    )
+    event = get_db().record_event(
+        role="sse",
+        status="indexed_workspace",
+        message=f"Indexed {result['repos_count']} repos under '{project['name']}' root",
+        project_id=project_id,
+        model_tier="deterministic",
+    )
+    await hub.broadcast({"type": "agent_event", "event": event})
+    return result
+
+
 @app.delete("/api/projects/{project_id}")
 async def delete_project(project_id: int) -> dict[str, Any]:
+    project = get_db().get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    if project.get("is_default"):
+        raise HTTPException(status_code=400, detail="Default master project cannot be deleted.")
     deleted = get_db().delete_project(project_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Project not found")

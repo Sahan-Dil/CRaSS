@@ -1,3 +1,4 @@
+import hashlib
 import json
 import re
 from datetime import datetime, timezone
@@ -9,9 +10,11 @@ from app.engine.tools import SKIP_DIRS
 
 
 def _workspace_slug(workspace_root: Path) -> str:
+    resolved = str(workspace_root.resolve()).lower()
+    short_hash = hashlib.sha1(resolved.encode("utf-8")).hexdigest()[:8]
     raw = f"{workspace_root.name}".strip()
-    slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", raw).strip("-").lower()
-    return slug or "default-workspace"
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", raw).strip("-").lower() or "workspace"
+    return f"{slug}-{short_hash}"
 
 
 def _discover_modules_in_repo(repo_dir: Path) -> dict[str, list[str]]:
