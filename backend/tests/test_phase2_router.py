@@ -17,6 +17,7 @@ def test_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     db_file = tmp_path / "phase2_office.db"
     test_db = OfficeDB(db_file)
     test_cfg = Settings(
+        _env_file=None,
         database_path=str(db_file),
         enable_google_one_pro=True,
         prefer_free_tier=True,

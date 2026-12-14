@@ -37,13 +37,13 @@ class Settings(BaseSettings):
     nvidia_nim_model: str = "deepseek-ai/deepseek-v4-pro"
 
     gemini_api_key: str = ""
-    gemini_free_model: str = "gemini-2.5-flash"
+    gemini_free_model: str = "gemini-3.1-flash-lite"
 
     groq_api_key: str = ""
     groq_free_model: str = "llama-3.3-70b-versatile"
 
     openrouter_api_key: str = ""
-    openrouter_free_model: str = "qwen/qwen3-coder:free"
+    openrouter_free_model: str = "openrouter/free"
     openrouter_paid_model: str = "deepseek/deepseek-v4-pro"
 
     # Ultra-cheap paid APIs

@@ -25,6 +25,7 @@ def office_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
     test_db = OfficeDB(db_file)
     test_cfg = Settings(
+        _env_file=None,
         database_path=str(db_file),
         projects_root=str(ws_root),
         skills_dir=str(skills_copy),
@@ -44,7 +45,7 @@ def office_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 def test_no_em_dash_anywhere_in_codebase() -> None:
     """Hard project rule: em-dash character (U+2014) must never appear anywhere in CRaSS."""
-    skip = {".git", ".venv", "__pycache__", ".pytest_cache", "node_modules", "dist"}
+    skip = {".git", ".venv", "__pycache__", ".pytest_cache", "node_modules", "dist", ".runtime", "modernize"}
     offenders: list[str] = []
     for p in REPO_ROOT.rglob("*"):
         if not p.is_file() or any(s in p.parts for s in skip):

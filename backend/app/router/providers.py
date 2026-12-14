@@ -284,7 +284,7 @@ class MultiProviderRouter:
         elif role_val in ("se", "qa"):
             order = []
             if rt["prefer_free_tier"] and not require_private:
-                order.extend(["nvidia_nim", "openrouter_free", "gemini_free", "groq_free"])
+                order.extend(["nvidia_nim", "gemini_free", "openrouter_free", "groq_free"])
             order.extend(["deepseek_fast", "openai_fast", "openrouter_paid"])
             if rt["enable_claude_code_pro"]:
                 order.append("claude_code_pro")

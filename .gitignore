@@ -27,6 +27,7 @@ npm-debug.log*
 
 # IDE / OS
 .vscode/settings.json
+.github/modernize/
 .idea/
 .DS_Store
 Thumbs.db
