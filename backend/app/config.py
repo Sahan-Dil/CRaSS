@@ -21,7 +21,6 @@ class Settings(BaseSettings):
     templates_dir: str = str(REPO_ROOT / "templates")
     skills_dir: str = str(REPO_ROOT / "skills")
     knowledge_dir: str = str(REPO_ROOT / "knowledge")
-    readonly_db_url: str = ""
 
     # Live runtime toggles (initial defaults; overridden by SQLite office_settings)
     enable_claude_code_pro: bool = False

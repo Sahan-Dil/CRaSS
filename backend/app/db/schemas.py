@@ -136,7 +136,6 @@ class RouterSettingsUpdate(BaseModel):
     max_task_cloud_tokens: Optional[int] = Field(default=None, ge=1000, le=5_000_000)
     compress_logs_with_tier1: Optional[bool] = None
     workspace_root: Optional[str] = None
-    readonly_db_url: Optional[str] = None
 
 
 class RouterCompleteRequest(BaseModel):

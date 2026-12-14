@@ -9,6 +9,7 @@ from app.engine.indexer import load_workspace_knowledge
 from app.engine.pipeline import EventEmitter, _extract_json, run_task_pipeline
 from app.engine.skills import append_learned_skill, load_context_skills
 from app.engine.tools import (
+    discover_repo_db_urls,
     tool_list_files,
     tool_read_file,
     tool_run_readonly_sql,
@@ -30,7 +31,7 @@ Format A - Call a tool:
 {"tool": "search_code", "args": {"query": "centerForming", "subpath": ""}}
 {"tool": "read_file", "args": {"path": "frontend/src/services/center.ts", "start_line": 1, "end_line": 120}}
 {"tool": "list_files", "args": {"subpath": ""}}
-{"tool": "run_readonly_sql", "args": {"query": "SELECT id, name, LENGTH(name) FROM m_group WHERE name LIKE '%ALUTHPARA%' LIMIT 20"}}
+{"tool": "run_readonly_sql", "args": {"query": "SELECT id, name, LENGTH(name) FROM m_group WHERE name LIKE '%ALUTHPARA%' LIMIT 20", "repo": ""}}
 {"tool": "save_context", "args": {"note": "Short verified fact about a module, repo, or DB table"}}
 
 Format B - Give your final verified answer (ONLY after inspecting the real files / DB):
@@ -76,8 +77,7 @@ async def _run_agentic_tool_chat(
     Real multi-step tool-use loop: lets the agent search files, read real code,
     and run strictly read-only SQL queries before giving a verified final answer.
     """
-    rt = router.get_runtime_settings()
-    readonly_db_url = rt.get("readonly_db_url", "")
+    detected_db_repos = list(discover_repo_db_urls(workspace_root).keys())
 
     knowledge_txt = load_workspace_knowledge(workspace_root, cfg.resolved_knowledge_dir())
     skills_txt = load_context_skills(cfg.resolved_skills_dir(), project["primary_stack"])
@@ -89,7 +89,7 @@ async def _run_agentic_tool_chat(
         f"Active Project: {project['name']} (is_default={project.get('is_default', False)})\n"
         f"Project Scope: {project.get('description') or 'Full workspace'}\n"
         f"Workspace Root (contains all repos): {workspace_root}\n"
-        f"Read-Only DB Configured: {'YES' if bool(readonly_db_url) else 'NO'}\n"
+        f"Repos with Auto-Detected Local DB Config: {detected_db_repos or 'None detected'}\n"
         + (f"\nSaved Project Context Notes:\n{project.get('context_notes')}\n" if project.get("context_notes") else "")
         + (f"\nAll Logical Projects Summary:\n{all_projects_summary}\n" if all_projects_summary else "")
         + (f"\nWorkspace Indexed Knowledge:\n{knowledge_txt}\n" if knowledge_txt else "")
@@ -169,11 +169,12 @@ async def _run_agentic_tool_chat(
             out = tool_read_file(workspace_root, path=fpath, start_line=s_line, end_line=e_line)
         elif tool_name == "run_readonly_sql":
             sql = str(args.get("query") or "")
+            repo_arg = str(args.get("repo") or "")
             await _emit_tool_event(
                 db, emit_cb, "debugger", "querying_db",
-                f"Running read-only SQL: {sql[:90]}", project["id"],
+                f"Running read-only SQL ({repo_arg or 'auto'}): {sql[:90]}", project["id"],
             )
-            out = tool_run_readonly_sql(readonly_db_url, query=sql)
+            out = tool_run_readonly_sql(workspace_root, query=sql, repo=repo_arg)
         elif tool_name == "save_context":
             note = str(args.get("note") or "").strip()
             if note:

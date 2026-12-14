@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
 import {
-  Database,
   FolderGit2,
   FolderOpen,
   Layers,
@@ -38,7 +37,6 @@ export function Sidebar({
   onRefresh,
 }: SidebarProps) {
   const [wsInput, setWsInput] = useState(workspace?.workspace_root || "D:/Projects");
-  const [dbUrlInput, setDbUrlInput] = useState("");
   const [showNewForm, setShowNewForm] = useState(false);
   const [showRepos, setShowRepos] = useState(false);
   const [newName, setNewName] = useState("");
@@ -51,12 +49,6 @@ export function Sidebar({
       setWsInput(workspace.workspace_root);
     }
   }, [workspace?.workspace_root]);
-
-  useEffect(() => {
-    if (providerStatus?.runtime_settings?.readonly_db_url !== undefined) {
-      setDbUrlInput(providerStatus.runtime_settings.readonly_db_url || "");
-    }
-  }, [providerStatus?.runtime_settings?.readonly_db_url]);
 
   const rt = providerStatus?.runtime_settings;
   const daily = providerStatus?.daily_usage;
@@ -98,11 +90,6 @@ export function Sidebar({
     } finally {
       setBusy(false);
     }
-  };
-
-  const handleSaveDbUrl = async (e: React.FormEvent) => {
-    e.preventDefault();
-    await onToggleSetting({ readonly_db_url: dbUrlInput.trim() });
   };
 
   return (
@@ -270,31 +257,6 @@ export function Sidebar({
               </button>
             );
           })}
-        </div>
-
-        {/* Optional Read-Only DB Connection for Real SQL Inspection */}
-        <div className="mt-4 rounded-lg border border-slate-800 bg-slate-950/70 p-2.5">
-          <label className="mb-1 flex items-center gap-1.5 text-[10px] font-medium uppercase tracking-wider text-slate-400">
-            <Database className="h-3 w-3 text-emerald-400" /> Read-Only DB URL (Optional)
-          </label>
-          <form onSubmit={handleSaveDbUrl} className="flex gap-1">
-            <input
-              type="password"
-              value={dbUrlInput}
-              onChange={(e) => setDbUrlInput(e.target.value)}
-              placeholder="mysql://user:pass@localhost:3306/db"
-              className="w-full rounded border border-slate-800 bg-slate-900 px-2 py-1 text-[11px] text-slate-200 placeholder-slate-500 focus:border-emerald-500 focus:outline-none"
-            />
-            <button
-              type="submit"
-              className="rounded bg-emerald-700/80 px-2 py-1 text-[10px] font-medium text-white hover:bg-emerald-600"
-            >
-              Save
-            </button>
-          </form>
-          <p className="mt-1 text-[10px] text-slate-500">
-            Strictly SELECT/SHOW only. Lets chat inspect real DB rows.
-          </p>
         </div>
       </div>
 

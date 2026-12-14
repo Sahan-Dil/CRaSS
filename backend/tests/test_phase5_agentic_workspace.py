@@ -55,6 +55,11 @@ def agentic_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     conn.commit()
     conn.close()
 
+    # Put the DB URL directly in backend/.env (exactly how real repos configure their DB!)
+    (ws_root / "backend" / ".env").write_text(
+        f"DATABASE_URL=sqlite:///{sample_db.as_posix()}\n", encoding="utf-8"
+    )
+
     test_db = OfficeDB(db_file)
     test_cfg = Settings(
         _env_file=None,
@@ -62,7 +67,6 @@ def agentic_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         projects_root=str(ws_root),
         skills_dir=str(skills_copy),
         knowledge_dir=str(knowledge_dir),
-        readonly_db_url=f"sqlite:///{sample_db}",
         enable_claude_code_pro=False,
         enable_google_one_pro=False,
         prefer_free_tier=True,
@@ -76,17 +80,17 @@ def agentic_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 def test_readonly_sql_blocks_writes_and_flags_double_spaces(agentic_env) -> None:
-    _client, _db, _router, _ws, sample_db, _kdir = agentic_env
-    url = f"sqlite:///{sample_db}"
+    _client, _db, _router, ws_root, _sample_db, _kdir = agentic_env
 
     # Destructive SQL MUST be blocked
-    bad1 = tool_run_readonly_sql(url, "DELETE FROM m_group")
+    bad1 = tool_run_readonly_sql(ws_root, "DELETE FROM m_group")
     assert "error" in bad1
-    bad2 = tool_run_readonly_sql(url, "SELECT * FROM m_group; DROP TABLE m_group")
+    bad2 = tool_run_readonly_sql(ws_root, "SELECT * FROM m_group; DROP TABLE m_group")
     assert "error" in bad2
 
-    # Valid SELECT MUST succeed and automatically flag the double-space whitespace anomaly!
-    good = tool_run_readonly_sql(url, "SELECT id, name FROM m_group WHERE name LIKE '%ALUTHPARA%'")
+    # Valid SELECT auto-discovers backend/.env DB config and flags the double-space anomaly!
+    good = tool_run_readonly_sql(ws_root, "SELECT id, name FROM m_group WHERE name LIKE '%ALUTHPARA%'", repo="backend")
+    assert good["repo"] == "backend"
     assert good["row_count"] == 1
     assert good["rows"][0]["name"] == "ALUTHPARA  NEW"
     assert len(good["whitespace_anomalies"]) == 1

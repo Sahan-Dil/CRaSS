@@ -188,27 +188,126 @@ def validate_readonly_sql(sql: str) -> None:
         raise ValueError("Write/DDL SQL keywords are strictly blocked in read-only mode.")
 
 
+def _parse_kv_file(fp: Path) -> dict[str, str]:
+    kv: dict[str, str] = {}
+    if not fp.exists() or not fp.is_file():
+        return kv
+    for line in fp.read_text(encoding="utf-8", errors="ignore").splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        kv[k.strip()] = v.strip().strip('"').strip("'")
+    return kv
+
+
+def _extract_db_url_from_kv(kv: dict[str, str], base_dir: Path) -> Optional[str]:
+    for key in ("DATABASE_URL", "DB_URL", "MYSQL_URL", "SQLITE_URL"):
+        val = kv.get(key, "").strip()
+        if val.startswith(("mysql://", "mariadb://", "mysql+pymysql://", "sqlite:///")):
+            return val
+        if val.startswith("file:"):
+            rel = val.replace("file:", "", 1).lstrip("./")
+            return f"sqlite:///{(base_dir / rel).resolve()}"
+
+    # JDBC URL (e.g. Fineract / Spring Boot application.properties)
+    for key in ("spring.datasource.url", "FINERACT_DEFAULT_TENANTDB_URL", "JDBC_URL"):
+        jdbc = kv.get(key, "").strip()
+        if jdbc.startswith("jdbc:mysql://") or jdbc.startswith("jdbc:mariadb://"):
+            body = jdbc.split("://", 1)[1].split("?", 1)[0]
+            user = kv.get("spring.datasource.username") or kv.get("DB_USER") or kv.get("MYSQL_USER") or "root"
+            pwd = kv.get("spring.datasource.password") or kv.get("DB_PASSWORD") or kv.get("MYSQL_PASSWORD") or ""
+            return f"mysql://{user}:{pwd}@{body}"
+
+    # Split host/port/user/password/name vars (Node / Nest / Fineract .env)
+    host = kv.get("DB_HOST") or kv.get("MYSQL_HOST") or kv.get("FINERACT_DEFAULT_TENANTDB_HOSTNAME")
+    name = kv.get("DB_NAME") or kv.get("DB_DATABASE") or kv.get("MYSQL_DATABASE") or kv.get("FINERACT_DEFAULT_TENANTDB_NAME")
+    if host and name:
+        port = kv.get("DB_PORT") or kv.get("MYSQL_PORT") or kv.get("FINERACT_DEFAULT_TENANTDB_PORT") or "3306"
+        user = kv.get("DB_USER") or kv.get("DB_USERNAME") or kv.get("MYSQL_USER") or kv.get("FINERACT_DEFAULT_TENANTDB_UID") or "root"
+        pwd = kv.get("DB_PASSWORD") or kv.get("DB_PASS") or kv.get("MYSQL_PASSWORD") or kv.get("FINERACT_DEFAULT_TENANTDB_PWD") or ""
+        return f"mysql://{user}:{pwd}@{host}:{port}/{name}"
+
+    return None
+
+
+def discover_repo_db_urls(workspace_root: Path) -> dict[str, str]:
+    """
+    Locally discovers DB connection URLs from repo .env / application.properties files
+    inside the workspace root. Used ONLY inside local Python for read-only queries;
+    credentials are NEVER returned to the LLM or UI.
+    """
+    found: dict[str, str] = {}
+    root = workspace_root.resolve()
+    candidates = [root]
+    try:
+        candidates.extend(
+            sorted(
+                [p for p in root.iterdir() if p.is_dir() and not p.name.startswith(".") and p.name not in SKIP_DIRS],
+                key=lambda p: p.name.lower(),
+            )
+        )
+    except Exception:
+        pass
+
+    env_rel_paths = (
+        ".env",
+        ".env.local",
+        ".env.development",
+        "src/main/resources/application.properties",
+        "src/main/resources/application-local.properties",
+        "fineract-provider/src/main/resources/application.properties",
+    )
+    for repo_dir in candidates:
+        label = "." if repo_dir == root else repo_dir.name
+        merged: dict[str, str] = {}
+        for rel in env_rel_paths:
+            merged.update(_parse_kv_file(repo_dir / rel))
+        url = _extract_db_url_from_kv(merged, repo_dir)
+        if url:
+            found[label] = url
+    return found
+
+
 def tool_run_readonly_sql(
-    db_url: str,
+    workspace_root: Path,
     query: str,
+    repo: str = "",
     max_rows: int = 30,
 ) -> dict[str, Any]:
     """
-    Executes strictly read-only SQL against a configured SQLite or MySQL/MariaDB database.
-    Preserves exact string representations (using repr-like markers for double spaces)
-    so subtle whitespace bugs like 'ALUTHPARA  NEW' are immediately visible!
+    Executes strictly read-only SQL by auto-discovering the repo's local .env / properties DB config.
+    Never exposes credentials and automatically flags double-space / trailing-space anomalies.
     """
-    if not db_url or not db_url.strip():
-        return {
-            "error": (
-                "No read-only database URL configured yet. Set it in Sidebar -> Read-Only DB URL "
-                "(e.g. mysql://user:pass@localhost:3306/fineract_default or sqlite:///path/to.db)."
-            )
-        }
     try:
         validate_readonly_sql(query)
     except ValueError as exc:
         return {"error": str(exc)}
+
+    discovered = discover_repo_db_urls(workspace_root)
+    if not discovered:
+        return {
+            "error": (
+                "No MySQL/MariaDB/SQLite DB config was auto-detected in workspace .env or application.properties files."
+            )
+        }
+
+    chosen_repo = repo.strip()
+    if chosen_repo and chosen_repo in discovered:
+        db_url = discovered[chosen_repo]
+    elif chosen_repo:
+        # Case-insensitive partial match on repo folder name
+        matched = next((k for k in discovered if chosen_repo.lower() in k.lower()), None)
+        if matched:
+            chosen_repo = matched
+            db_url = discovered[matched]
+        else:
+            return {
+                "error": f"No DB config found for repo '{chosen_repo}'. Available repos with DB config: {list(discovered.keys())}"
+            }
+    else:
+        chosen_repo = next(iter(discovered.keys()))
+        db_url = discovered[chosen_repo]
 
     url = db_url.strip()
     sql = query.strip().rstrip(";")
@@ -218,7 +317,7 @@ def tool_run_readonly_sql(
         raw_path = url.replace("sqlite:///", "", 1) if url.startswith("sqlite:///") else url
         db_file = Path(raw_path)
         if not db_file.exists():
-            return {"error": f"SQLite file not found: {db_file}"}
+            return {"error": f"SQLite file not found for repo '{chosen_repo}'."}
         conn = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True, timeout=10.0)
         conn.row_factory = sqlite3.Row
         try:
@@ -228,7 +327,9 @@ def tool_run_readonly_sql(
             formatted = [dict(r) for r in rows]
         finally:
             conn.close()
-        return _format_sql_result(sql, cols, formatted)
+        res = _format_sql_result(sql, cols, formatted)
+        res["repo"] = chosen_repo
+        return res
 
     # 2. MySQL / MariaDB support (e.g. Fineract / NestJS / Prisma MySQL)
     if url.startswith("mysql://") or url.startswith("mariadb://") or url.startswith("mysql+pymysql://"):
@@ -249,7 +350,6 @@ def tool_run_readonly_sql(
         )
         try:
             with conn.cursor() as cur:
-                # Enforce session read-only safety at DB level too
                 try:
                     cur.execute("SET SESSION TRANSACTION READ ONLY")
                 except Exception:
@@ -259,9 +359,11 @@ def tool_run_readonly_sql(
                 cols = [d[0] for d in (cur.description or [])]
         finally:
             conn.close()
-        return _format_sql_result(sql, cols, rows)
+        res = _format_sql_result(sql, cols, rows)
+        res["repo"] = chosen_repo
+        return res
 
-    return {"error": f"Unsupported DB URL scheme. Supported: mysql://, mariadb://, sqlite:///"}
+    return {"error": f"Unsupported DB scheme in repo '{chosen_repo}'. Supported: mysql://, mariadb://, sqlite:///"}
 
 
 def _format_sql_result(sql: str, cols: list[str], rows: list[dict[str, Any]]) -> dict[str, Any]:

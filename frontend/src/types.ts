@@ -88,7 +88,6 @@ export interface RouterSettings {
   max_task_cloud_tokens: number;
   compress_logs_with_tier1: boolean;
   workspace_root: string;
-  readonly_db_url: string;
 }
 
 export interface ProviderItem {
