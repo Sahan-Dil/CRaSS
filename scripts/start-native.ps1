@@ -1,16 +1,18 @@
 <#
 .SYNOPSIS
-  Starts CRaSS Virtual Office natively on Windows (no Docker Desktop overhead).
-  Ideal for 16GB RAM laptops running VS Code + target apps simultaneously.
+  Starts CRaSS Virtual Office (Chatbot + Embedded Office Floorplan + Tasks UI)
+  natively on Windows in ONE lightweight process (~200MB RAM, no Docker overhead).
 #>
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $BackendDir = Join-Path $RepoRoot "backend"
+$FrontendDir = Join-Path $RepoRoot "frontend"
+$FrontendDist = Join-Path $FrontendDir "dist\index.html"
 $VenvPython = Join-Path $BackendDir ".venv\Scripts\python.exe"
 
 if (-not (Test-Path (Join-Path $RepoRoot ".env"))) {
     Copy-Item (Join-Path $RepoRoot ".env.example") (Join-Path $RepoRoot ".env")
-    Write-Host "[CRaSS] Created .env from .env.example. Edit it to add API keys if needed." -ForegroundColor Yellow
+    Write-Host "[CRaSS] Created .env from .env.example. Add free/paid API keys or Pro toggles anytime." -ForegroundColor Yellow
 }
 
 if (-not (Test-Path $VenvPython)) {
@@ -25,6 +27,14 @@ if (-not (Test-Path $VenvPython)) {
     & $VenvPython -m pip install -r (Join-Path $BackendDir "requirements.txt")
 }
 
-Write-Host "[CRaSS] Starting Office Backend on http://localhost:8100 ..." -ForegroundColor Green
+if (-not (Test-Path $FrontendDist)) {
+    Write-Host "[CRaSS] Building local Web UI bundle (one-time setup)..." -ForegroundColor Cyan
+    Set-Location $FrontendDir
+    npm.cmd install
+    npm.cmd run build
+}
+
+Write-Host "[CRaSS] Launching CRaSS Chatbot & Virtual Office UI at http://localhost:8100 ..." -ForegroundColor Green
+Start-Process "http://localhost:8100"
 Set-Location $BackendDir
-& $VenvPython -m uvicorn app.main:app --host 0.0.0.0 --port 8100 --reload
+& $VenvPython -m uvicorn app.main:app --host 0.0.0.0 --port 8100

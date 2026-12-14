@@ -295,3 +295,10 @@ def test_project_context_chatbot_modes(office_env, monkeypatch: pytest.MonkeyPat
     # Persistent project chat history
     hist = client.get(f"/api/projects/{proj['id']}/chat").json()
     assert len(hist) == 4
+
+
+def test_built_frontend_spa_served_at_root(office_env) -> None:
+    client, _db, _router, _ws, _skills = office_env
+    res = client.get("/")
+    assert res.status_code == 200
+    assert "CRaSS" in res.text

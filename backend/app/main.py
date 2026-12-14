@@ -6,8 +6,10 @@ from typing import Any, Optional
 import httpx
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
-from app.config import settings
+from app.config import REPO_ROOT, settings
 from app.db.database import OfficeDB
 from app.db.schemas import (
     AgentEventOut,
@@ -109,7 +111,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="CRaSS Virtual AI Engineering Office",
-    version="0.3.0-phase3",
+    version="0.4.0-phase4",
     lifespan=lifespan,
 )
 
@@ -127,7 +129,7 @@ async def health() -> dict[str, Any]:
     rt = get_router().get_runtime_settings()
     return {
         "status": "ok",
-        "phase": 3,
+        "phase": 4,
         "hardware_profile": settings.hardware_profile,
         "claude_code_pro_enabled": rt["enable_claude_code_pro"],
         "google_one_pro_enabled": rt["enable_google_one_pro"],
@@ -724,3 +726,22 @@ async def websocket_events(ws: WebSocket) -> None:
             await ws.receive_text()
     except WebSocketDisconnect:
         hub.disconnect(ws)
+
+
+# ------------------------------------------------------------------------------
+# Single-Process Local SPA Serving (Serves built frontend/dist at /)
+# ------------------------------------------------------------------------------
+FRONTEND_DIST = REPO_ROOT / "frontend" / "dist"
+if (FRONTEND_DIST / "assets").exists():
+    app.mount("/assets", StaticFiles(directory=str(FRONTEND_DIST / "assets")), name="assets")
+
+
+@app.get("/", include_in_schema=False)
+async def serve_spa_root():
+    index_file = FRONTEND_DIST / "index.html"
+    if index_file.exists():
+        return FileResponse(str(index_file))
+    return {
+        "message": "CRaSS Backend is running. Build frontend with 'cd frontend && npm install && npm run build' or run Vite on port 3100.",
+        "docs": "/docs",
+    }
