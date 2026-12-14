@@ -34,10 +34,14 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ workspace_root }),
     }),
-  createWorkspaceProject: (name: string, path?: string) =>
+  indexWorkspace: () =>
+    req<{ repos_count: number; indexed_at: string }>("/api/workspace/index", {
+      method: "POST",
+    }),
+  createWorkspaceProject: (name: string, description = "") =>
     req<Project>("/api/workspace/create-project", {
       method: "POST",
-      body: JSON.stringify({ name, path: path || null, scaffold_docs: false }),
+      body: JSON.stringify({ name, description, scaffold_docs: false }),
     }),
   registerExistingProject: (path: string, scaffold_docs = false) =>
     req<Project>("/api/projects", {

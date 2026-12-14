@@ -20,6 +20,8 @@ class Settings(BaseSettings):
     database_path: str = str(REPO_ROOT / "data" / "office.db")
     templates_dir: str = str(REPO_ROOT / "templates")
     skills_dir: str = str(REPO_ROOT / "skills")
+    knowledge_dir: str = str(REPO_ROOT / "knowledge")
+    readonly_db_url: str = ""
 
     # Live runtime toggles (initial defaults; overridden by SQLite office_settings)
     enable_claude_code_pro: bool = False
@@ -80,6 +82,12 @@ class Settings(BaseSettings):
 
     def resolved_skills_dir(self) -> Path:
         p = Path(self.skills_dir)
+        if not p.is_absolute():
+            p = (REPO_ROOT / p).resolve()
+        return p
+
+    def resolved_knowledge_dir(self) -> Path:
+        p = Path(self.knowledge_dir)
         if not p.is_absolute():
             p = (REPO_ROOT / p).resolve()
         return p

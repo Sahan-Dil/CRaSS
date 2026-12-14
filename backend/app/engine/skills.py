@@ -30,7 +30,7 @@ def read_skill(skills_dir: Path, name: str) -> str:
 
 def load_context_skills(skills_dir: Path, primary_stack: str = "generic") -> str:
     """Loads compact, relevant shared skills from the main CRaSS repo for any project."""
-    names = ["core-rules", primary_stack, "debugging-db-sync", "learned-patterns"]
+    names = ["core-rules", "workspace-context", primary_stack, "debugging-db-sync", "learned-patterns"]
     sections: list[str] = []
     seen: set[str] = set()
     for name in names:

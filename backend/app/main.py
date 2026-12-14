@@ -34,6 +34,7 @@ from app.db.schemas import (
 )
 from app.engine.chatbot import handle_project_chat
 from app.engine.gates import run_quality_gates
+from app.engine.indexer import index_workspace_codebase
 from app.engine.pipeline import approve_task_and_update_handbook, run_task_pipeline
 from app.engine.scanner import scaffold_project_docs, scan_project
 from app.engine.skills import append_learned_skill, list_skills, read_skill
@@ -179,10 +180,14 @@ async def get_workspace() -> dict[str, Any]:
     rt = get_router().get_runtime_settings()
     root_path = Path(rt["workspace_root"])
     discovered = discover_workspace_directories(root_path)
+    # Always guarantee the Default Master Project exists and points to current workspace root
+    if root_path.exists() and root_path.is_dir():
+        get_db().ensure_default_project(
+            workspace_root=str(root_path.resolve()),
+            primary_stack="multi-repo" if len(discovered) > 1 else "workspace",
+            detected_tools=[f"{len(discovered)} repos"] if discovered else ["Unified Workspace"],
+        )
     registered = get_db().list_projects()
-    registered_paths = {str(Path(p["path"]).resolve()).lower(): p["id"] for p in registered}
-    for d in discovered:
-        d["registered_project_id"] = registered_paths.get(str(Path(d["path"]).resolve()).lower())
     return {
         "workspace_root": str(root_path),
         "exists": root_path.exists() and root_path.is_dir(),
@@ -196,10 +201,51 @@ async def select_workspace(payload: WorkspaceSelectRequest) -> dict[str, Any]:
     target = Path(payload.workspace_root).resolve()
     target.mkdir(parents=True, exist_ok=True)
     updated = get_router().update_runtime_settings({"workspace_root": str(target)})
+    discovered = discover_workspace_directories(target)
+    get_db().ensure_default_project(
+        workspace_root=str(target),
+        primary_stack="multi-repo" if len(discovered) > 1 else "workspace",
+        detected_tools=[f"{len(discovered)} repos"] if discovered else ["Unified Workspace"],
+    )
     return {
         "workspace_root": updated["workspace_root"],
-        "directories": discover_workspace_directories(target),
+        "directories": discovered,
     }
+
+
+@app.post("/api/workspace/index")
+async def index_workspace() -> dict[str, Any]:
+    """Deep-scans all repos inside the Workspace Root and builds persistent knowledge & skills."""
+    rt = get_router().get_runtime_settings()
+    ws_root = Path(rt["workspace_root"]).resolve()
+    if not ws_root.exists() or not ws_root.is_dir():
+        raise HTTPException(status_code=400, detail=f"Workspace root not found: {ws_root}")
+
+    result = index_workspace_codebase(
+        workspace_root=ws_root,
+        templates_dir=settings.resolved_templates_dir(),
+        knowledge_dir=settings.resolved_knowledge_dir(),
+        skills_dir=settings.resolved_skills_dir(),
+    )
+    all_tools: list[str] = []
+    for r in result["repos"]:
+        for t in r["tools"]:
+            if t not in all_tools:
+                all_tools.append(t)
+    default_proj = get_db().ensure_default_project(
+        workspace_root=str(ws_root),
+        primary_stack="multi-repo" if result["repos_count"] > 1 else "workspace",
+        detected_tools=all_tools[:8] or ["Unified Workspace"],
+    )
+    event = get_db().record_event(
+        role="sse",
+        status="indexed_workspace",
+        message=f"Indexed {result['repos_count']} repos and saved workspace knowledge & skills",
+        project_id=default_proj["id"],
+        model_tier="deterministic",
+    )
+    await hub.broadcast({"type": "agent_event", "event": event})
+    return result
 
 
 @app.post("/api/workspace/create-project", response_model=ProjectOut)
@@ -212,6 +258,7 @@ async def workspace_create_project(payload: WorkspaceProjectCreateRequest) -> di
             name=payload.name,
             templates_dir=settings.resolved_templates_dir(),
             project_path=payload.path,
+            description=payload.description,
             scaffold_docs=payload.scaffold_docs,
         )
     except ValueError as exc:
@@ -226,11 +273,13 @@ async def workspace_create_project(payload: WorkspaceProjectCreateRequest) -> di
         package_manager=scan["package_manager"],
         gates=scan["gates"],
         default_branch=scan["default_branch"],
+        is_default=False,
+        description=created["description"],
     )
     event = get_db().record_event(
         role="sse",
         status="project_created",
-        message=f"Created new project '{project['name']}' ({project['primary_stack']}) inside workspace",
+        message=f"Created logical project '{project['name']}' on shared workspace",
         project_id=project["id"],
         model_tier="deterministic",
     )

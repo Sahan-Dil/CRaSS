@@ -158,6 +158,21 @@ export function ChatPanel({
                 <pre className="whitespace-pre-wrap font-sans text-[13px]">
                   {m.content}
                 </pre>
+                {Array.isArray(m.metadata?.tool_trace) &&
+                  (m.metadata.tool_trace as Array<{ step: number; tool: string; args: Record<string, unknown> }>).length > 0 && (
+                    <details className="mt-2 rounded-lg border border-slate-800 bg-slate-950/70 px-2.5 py-1.5 text-[11px] text-slate-400">
+                      <summary className="cursor-pointer font-medium text-emerald-300">
+                        Verified with {(m.metadata.tool_trace as unknown[]).length} live tool call(s)
+                      </summary>
+                      <ul className="mt-1.5 space-y-1 font-mono text-[10px]">
+                        {(m.metadata.tool_trace as Array<{ step: number; tool: string; args: Record<string, unknown> }>).map((t) => (
+                          <li key={t.step} className="truncate text-slate-300">
+                            {t.step}. {t.tool}({JSON.stringify(t.args)})
+                          </li>
+                        ))}
+                      </ul>
+                    </details>
+                  )}
               </div>
               {isUser && (
                 <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-slate-800 text-slate-300">

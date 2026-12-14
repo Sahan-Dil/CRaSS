@@ -1,16 +1,8 @@
-import re
 from pathlib import Path
 from typing import Any
 
 from app.engine.scanner import scaffold_project_docs, scan_project
 from app.engine.worktree import is_git_repo
-
-
-def _slug_folder(name: str) -> str:
-    slug = re.sub(r"[^a-zA-Z0-9 _-]+", "", name.strip()).strip()
-    if not slug:
-        raise ValueError("Project name must contain letters or numbers.")
-    return slug
 
 
 def _count_sub_repos(folder: Path) -> int:
@@ -25,7 +17,7 @@ def _count_sub_repos(folder: Path) -> int:
 
 
 def discover_workspace_directories(workspace_root: Path) -> list[dict[str, Any]]:
-    """Lists ALL subdirectories inside the selected workspace root folder."""
+    """Lists all code repos/folders inside the unified workspace root."""
     if not workspace_root.exists() or not workspace_root.is_dir():
         return []
     entries: list[dict[str, Any]] = []
@@ -50,18 +42,18 @@ def create_project_in_workspace(
     name: str,
     templates_dir: Path,
     project_path: str | None = None,
+    description: str = "",
     scaffold_docs: bool = False,
 ) -> dict[str, Any]:
     """
-    Creates or registers a project pointing to a root folder (supports multiple repos & languages).
-    STRICT RULE: NEVER initializes a Git repo and NEVER writes starter language boilerplate.
+    Creates a logical project (e.g. Recordroom, Membership) sharing the SAME Workspace Root.
+    STRICT RULE: Never creates a Git repo, never creates starter boilerplate, and never forces
+    separate folders unless an explicit override path is provided.
     """
     if project_path and project_path.strip():
         project_dir = Path(project_path.strip()).resolve()
     else:
-        workspace_root.mkdir(parents=True, exist_ok=True)
-        folder_name = _slug_folder(name)
-        project_dir = (workspace_root / folder_name).resolve()
+        project_dir = workspace_root.resolve()
 
     project_dir.mkdir(parents=True, exist_ok=True)
     scan = scan_project(project_dir, templates_dir)
@@ -72,5 +64,6 @@ def create_project_in_workspace(
     return {
         "name": name.strip() or project_dir.name,
         "path": str(project_dir),
+        "description": description.strip(),
         "scan": scan,
     }

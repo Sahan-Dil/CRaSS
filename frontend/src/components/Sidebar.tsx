@@ -1,13 +1,15 @@
 import { useEffect, useState } from "react";
 import {
-  Check,
+  Database,
   FolderGit2,
   FolderOpen,
+  Layers,
   Plus,
   RefreshCw,
-  Search,
+  ScanSearch,
   ShieldCheck,
   Sparkles,
+  Star,
   Zap,
 } from "lucide-react";
 import type { Project, ProviderStatusResponse, RouterSettings, WorkspaceState } from "../types";
@@ -18,8 +20,8 @@ interface SidebarProps {
   providerStatus: ProviderStatusResponse | null;
   onSelectProject: (id: number) => void;
   onChangeWorkspace: (rootPath: string) => Promise<void>;
-  onCreateProject: (name: string, rootPath?: string) => Promise<void>;
-  onAttachFolder: (folderPath: string) => Promise<void>;
+  onIndexWorkspace: () => Promise<void>;
+  onCreateProject: (name: string, description: string) => Promise<void>;
   onToggleSetting: (patch: Partial<RouterSettings>) => Promise<void>;
   onRefresh: () => void;
 }
@@ -30,24 +32,31 @@ export function Sidebar({
   providerStatus,
   onSelectProject,
   onChangeWorkspace,
+  onIndexWorkspace,
   onCreateProject,
-  onAttachFolder,
   onToggleSetting,
   onRefresh,
 }: SidebarProps) {
   const [wsInput, setWsInput] = useState(workspace?.workspace_root || "D:/Projects");
+  const [dbUrlInput, setDbUrlInput] = useState("");
   const [showNewForm, setShowNewForm] = useState(false);
+  const [showRepos, setShowRepos] = useState(false);
   const [newName, setNewName] = useState("");
-  const [newPath, setNewPath] = useState("");
-  const [dirSearch, setDirSearch] = useState("");
+  const [newDesc, setNewDesc] = useState("");
   const [busy, setBusy] = useState(false);
+  const [indexing, setIndexing] = useState(false);
 
-  // Always keep workspace input synced with backend workspace_root
   useEffect(() => {
     if (workspace?.workspace_root) {
       setWsInput(workspace.workspace_root);
     }
   }, [workspace?.workspace_root]);
+
+  useEffect(() => {
+    if (providerStatus?.runtime_settings?.readonly_db_url !== undefined) {
+      setDbUrlInput(providerStatus.runtime_settings.readonly_db_url || "");
+    }
+  }, [providerStatus?.runtime_settings?.readonly_db_url]);
 
   const rt = providerStatus?.runtime_settings;
   const daily = providerStatus?.daily_usage;
@@ -55,11 +64,7 @@ export function Sidebar({
   const agyProv = providers.find((p) => p.id === "antigravity_pro");
   const claudeProv = providers.find((p) => p.id === "claude_code_pro");
   const freeReady = providers.filter((p) => p.tier === "free" && p.configured).length;
-
-  const allDirs = workspace?.directories || [];
-  const filteredDirs = allDirs.filter((d) =>
-    d.name.toLowerCase().includes(dirSearch.trim().toLowerCase())
-  );
+  const workspaceRepos = workspace?.directories || [];
 
   const handleWsSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -72,18 +77,32 @@ export function Sidebar({
     }
   };
 
+  const handleIndex = async () => {
+    setIndexing(true);
+    try {
+      await onIndexWorkspace();
+    } finally {
+      setIndexing(false);
+    }
+  };
+
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newName.trim()) return;
     setBusy(true);
     try {
-      await onCreateProject(newName.trim(), newPath.trim() || undefined);
+      await onCreateProject(newName.trim(), newDesc.trim());
       setNewName("");
-      setNewPath("");
+      setNewDesc("");
       setShowNewForm(false);
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleSaveDbUrl = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await onToggleSetting({ readonly_db_url: dbUrlInput.trim() });
   };
 
   return (
@@ -96,7 +115,7 @@ export function Sidebar({
           </div>
           <div>
             <h1 className="text-sm font-semibold text-white">CRaSS Office</h1>
-            <p className="text-[11px] text-slate-400">Multi-Repo Dev & Debug Hub</p>
+            <p className="text-[11px] text-slate-400">Unified Workspace & Debugger</p>
           </div>
         </div>
         <button
@@ -108,16 +127,16 @@ export function Sidebar({
         </button>
       </div>
 
-      {/* Workspace Root Selector */}
+      {/* Unified Workspace Root + Scan & Learn Button */}
       <div className="border-b border-slate-800 p-3">
         <label className="mb-1.5 flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wider text-slate-400">
-          <FolderOpen className="h-3.5 w-3.5" /> Workspace Root
+          <FolderOpen className="h-3.5 w-3.5" /> Workspace Root (All Repos)
         </label>
         <form onSubmit={handleWsSubmit} className="flex gap-1.5">
           <input
             value={wsInput}
             onChange={(e) => setWsInput(e.target.value)}
-            placeholder="D:/Projects"
+            placeholder="D:/Projects/MyWorkspace"
             className="w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 focus:border-indigo-500 focus:outline-none"
           />
           <button
@@ -128,24 +147,55 @@ export function Sidebar({
             Set
           </button>
         </form>
-        {workspace && !workspace.exists && (
-          <p className="mt-1 text-[10px] text-amber-400">
-            Folder does not exist yet. Click Set to create or pick an existing path.
-          </p>
+
+        <button
+          type="button"
+          disabled={indexing}
+          onClick={handleIndex}
+          className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-md border border-indigo-500/40 bg-indigo-600/20 py-1.5 text-xs font-medium text-indigo-200 hover:bg-indigo-600/35 disabled:opacity-50"
+        >
+          <ScanSearch className="h-3.5 w-3.5" />
+          {indexing ? "Scanning repos & collecting skills..." : "Scan & Learn Codebase"}
+        </button>
+
+        {/* Compact view of repos inside this ONE unified workspace */}
+        <button
+          type="button"
+          onClick={() => setShowRepos((s) => !s)}
+          className="mt-2 flex w-full items-center justify-between text-[11px] text-slate-400 hover:text-slate-200"
+        >
+          <span className="flex items-center gap-1">
+            <Layers className="h-3 w-3 text-sky-400" />
+            Codebase folders in root ({workspaceRepos.length})
+          </span>
+          <span>{showRepos ? "Hide" : "Show"}</span>
+        </button>
+
+        {showRepos && (
+          <div className="mt-1.5 max-h-32 space-y-0.5 overflow-y-auto rounded-md border border-slate-800 bg-slate-950 p-2 text-[11px] text-slate-400">
+            {workspaceRepos.map((r) => (
+              <div key={r.path} className="flex items-center justify-between truncate">
+                <span className="truncate text-slate-300">{r.name}</span>
+                <span className="ml-2 text-[10px] text-slate-500">
+                  {r.is_git_repo ? "git" : "dir"}
+                </span>
+              </div>
+            ))}
+          </div>
         )}
       </div>
 
-      {/* Projects + Workspace Folders */}
+      {/* Logical Projects (Default + Recordroom, Membership, etc. - all on same workspace) */}
       <div className="flex-1 overflow-y-auto p-3">
         <div className="mb-2 flex items-center justify-between">
           <span className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
-            Active Projects ({workspace?.registered_projects.length || 0})
+            Projects ({workspace?.registered_projects.length || 0})
           </span>
           <button
             onClick={() => setShowNewForm((s) => !s)}
             className="flex items-center gap-1 rounded-md bg-indigo-600/90 px-2 py-1 text-[11px] font-medium text-white hover:bg-indigo-500"
           >
-            <Plus className="h-3 w-3" /> Add Project
+            <Plus className="h-3 w-3" /> New Project
           </button>
         </div>
 
@@ -157,18 +207,18 @@ export function Sidebar({
             <input
               value={newName}
               onChange={(e) => setNewName(e.target.value)}
-              placeholder="Project name (e.g. Flexiride Workspace)"
+              placeholder="Project name (e.g. Recordroom, Membership)"
               className="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
               required
             />
             <input
-              value={newPath}
-              onChange={(e) => setNewPath(e.target.value)}
-              placeholder={`Optional root path (default: ${workspace?.workspace_root || "D:/Projects"}/${newName || "name"})`}
+              value={newDesc}
+              onChange={(e) => setNewDesc(e.target.value)}
+              placeholder="Short scope (optional)"
               className="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-xs text-slate-200 focus:border-indigo-500 focus:outline-none"
             />
             <p className="text-[10px] text-slate-400">
-              No language selection or git init. Points CRaSS to the folder and auto-detects all repos inside.
+              Shares the same workspace codebase (backend/frontend/mobile). No repo created.
             </p>
             <div className="flex justify-end gap-1.5">
               <button
@@ -183,7 +233,7 @@ export function Sidebar({
                 disabled={busy}
                 className="rounded bg-indigo-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
               >
-                Create Project
+                Create
               </button>
             </div>
           </form>
@@ -204,91 +254,51 @@ export function Sidebar({
               >
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-1.5 truncate text-xs font-medium">
-                    <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
+                    {p.is_default ? (
+                      <Star className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                    ) : (
+                      <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
+                    )}
                     <span className="truncate">{p.name}</span>
                   </div>
                   <div className="mt-0.5 truncate text-[10px] text-slate-400">
-                    {p.detected_tools.slice(0, 3).join(", ") || p.primary_stack}
+                    {p.is_default
+                      ? "Master context of ALL projects & live issues"
+                      : p.description || "Shared workspace module"}
                   </div>
                 </div>
               </button>
             );
           })}
-
-          {(workspace?.registered_projects.length || 0) === 0 && (
-            <p className="rounded-lg border border-dashed border-slate-800 p-2.5 text-center text-xs text-slate-500">
-              Pick any folder below or click Add Project.
-            </p>
-          )}
         </div>
 
-        {/* ALL discovered folders inside Workspace Root */}
-        <div className="mt-4">
-          <div className="mb-1.5 flex items-center justify-between">
-            <span className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
-              Workspace Folders ({allDirs.length})
-            </span>
-          </div>
-
-          {allDirs.length > 5 && (
-            <div className="relative mb-2">
-              <Search className="pointer-events-none absolute left-2 top-2 h-3.5 w-3.5 text-slate-500" />
-              <input
-                value={dirSearch}
-                onChange={(e) => setDirSearch(e.target.value)}
-                placeholder="Filter folders..."
-                className="w-full rounded-md border border-slate-800 bg-slate-950 py-1.5 pl-7 pr-2 text-xs text-slate-200 placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
-              />
-            </div>
-          )}
-
-          <div className="max-h-56 space-y-1 overflow-y-auto pr-0.5">
-            {filteredDirs.map((d) => {
-              const isAdded = Boolean(d.registered_project_id);
-              return (
-                <div
-                  key={d.path}
-                  className="flex items-center justify-between rounded-md border border-slate-800/80 bg-slate-950/60 px-2 py-1.5 text-xs"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate text-slate-200">{d.name}</div>
-                    <div className="text-[10px] text-slate-500">
-                      {d.sub_repo_count && d.sub_repo_count > 0
-                        ? `${d.sub_repo_count} sub-repos`
-                        : d.is_git_repo
-                          ? "git repo"
-                          : "folder"}
-                    </div>
-                  </div>
-                  {isAdded ? (
-                    <button
-                      onClick={() =>
-                        d.registered_project_id &&
-                        onSelectProject(d.registered_project_id)
-                      }
-                      className="ml-2 flex shrink-0 items-center gap-0.5 rounded bg-emerald-500/15 px-2 py-0.5 text-[10px] text-emerald-300 hover:bg-emerald-500/25"
-                    >
-                      <Check className="h-3 w-3" /> Open
-                    </button>
-                  ) : (
-                    <button
-                      onClick={() => onAttachFolder(d.path)}
-                      className="ml-2 shrink-0 rounded bg-slate-800 px-2 py-0.5 text-[10px] text-indigo-300 hover:bg-indigo-600 hover:text-white"
-                    >
-                      + Add
-                    </button>
-                  )}
-                </div>
-              );
-            })}
-            {filteredDirs.length === 0 && (
-              <p className="text-[11px] text-slate-500">No matching folders in root.</p>
-            )}
-          </div>
+        {/* Optional Read-Only DB Connection for Real SQL Inspection */}
+        <div className="mt-4 rounded-lg border border-slate-800 bg-slate-950/70 p-2.5">
+          <label className="mb-1 flex items-center gap-1.5 text-[10px] font-medium uppercase tracking-wider text-slate-400">
+            <Database className="h-3 w-3 text-emerald-400" /> Read-Only DB URL (Optional)
+          </label>
+          <form onSubmit={handleSaveDbUrl} className="flex gap-1">
+            <input
+              type="password"
+              value={dbUrlInput}
+              onChange={(e) => setDbUrlInput(e.target.value)}
+              placeholder="mysql://user:pass@localhost:3306/db"
+              className="w-full rounded border border-slate-800 bg-slate-900 px-2 py-1 text-[11px] text-slate-200 placeholder-slate-500 focus:border-emerald-500 focus:outline-none"
+            />
+            <button
+              type="submit"
+              className="rounded bg-emerald-700/80 px-2 py-1 text-[10px] font-medium text-white hover:bg-emerald-600"
+            >
+              Save
+            </button>
+          </form>
+          <p className="mt-1 text-[10px] text-slate-500">
+            Strictly SELECT/SHOW only. Lets chat inspect real DB rows.
+          </p>
         </div>
       </div>
 
-      {/* Subscription Packages & Free Pool Toggles (No Paid API Keys Needed) */}
+      {/* Subscription Packages & Free Pool Toggles */}
       <div className="border-t border-slate-800 bg-slate-950/70 p-3">
         <div className="mb-2 flex items-center justify-between">
           <span className="flex items-center gap-1 text-[11px] font-medium uppercase tracking-wider text-slate-400">

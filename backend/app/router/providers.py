@@ -99,6 +99,9 @@ class MultiProviderRouter:
             "workspace_root": str(
                 stored.get("workspace_root", self.cfg.projects_root)
             ),
+            "readonly_db_url": str(
+                stored.get("readonly_db_url", self.cfg.readonly_db_url)
+            ),
         }
 
     def update_runtime_settings(self, updates: dict[str, Any]) -> dict[str, Any]:

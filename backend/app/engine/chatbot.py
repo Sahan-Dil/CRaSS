@@ -1,13 +1,208 @@
+import json
 from pathlib import Path
 from typing import Any, Optional
 
 from app.config import Settings
 from app.db.database import OfficeDB
 from app.db.schemas import AgentRole, TaskType
-from app.engine.pipeline import EventEmitter, run_task_pipeline
-from app.engine.skills import load_context_skills
+from app.engine.indexer import load_workspace_knowledge
+from app.engine.pipeline import EventEmitter, _extract_json, run_task_pipeline
+from app.engine.skills import append_learned_skill, load_context_skills
+from app.engine.tools import (
+    tool_list_files,
+    tool_read_file,
+    tool_run_readonly_sql,
+    tool_search_code,
+)
 from app.router.debugger import inspect_repo_health, triage_incident
 from app.router.providers import MultiProviderRouter
+
+AGENT_TOOLS_PROMPT = """You are the CRaSS Project Tech Lead & Debugger Agent.
+You have REAL local tools to inspect the user's actual codebase (all repos inside their workspace) and read-only database.
+
+CRITICAL RULES:
+1. NEVER guess file contents, routes, or database values. ALWAYS call tools first to verify real code and real DB rows!
+2. Never use the em-dash character anywhere; use a plain hyphen (-).
+3. Stay strictly read-only during chat/debug (never claim you modified code).
+4. Respond ONLY with a single valid JSON object in ONE of these two formats:
+
+Format A - Call a tool:
+{"tool": "search_code", "args": {"query": "centerForming", "subpath": ""}}
+{"tool": "read_file", "args": {"path": "frontend/src/services/center.ts", "start_line": 1, "end_line": 120}}
+{"tool": "list_files", "args": {"subpath": ""}}
+{"tool": "run_readonly_sql", "args": {"query": "SELECT id, name, LENGTH(name) FROM m_group WHERE name LIKE '%ALUTHPARA%' LIMIT 20"}}
+{"tool": "save_context", "args": {"note": "Short verified fact about a module, repo, or DB table"}}
+
+Format B - Give your final verified answer (ONLY after inspecting the real files / DB):
+{"final_answer": "Concise, evidence-backed answer citing exact file paths, line numbers, and/or SQL output."}
+"""
+
+
+async def _emit_tool_event(
+    db: OfficeDB,
+    emit_cb: Optional[EventEmitter],
+    role: str,
+    status: str,
+    message: str,
+    project_id: int,
+    file_path: Optional[str] = None,
+) -> None:
+    ev = db.record_event(
+        role=role,
+        status=status,
+        message=message.replace("\u2014", "-"),
+        project_id=project_id,
+        file_path=file_path,
+        model_tier="tool",
+    )
+    if emit_cb:
+        await emit_cb({"type": "agent_event", "event": ev})
+
+
+async def _run_agentic_tool_chat(
+    db: OfficeDB,
+    router: MultiProviderRouter,
+    cfg: Settings,
+    project: dict[str, Any],
+    workspace_root: Path,
+    user_message: str,
+    role: AgentRole,
+    extra_context: str = "",
+    require_private: bool = False,
+    emit_cb: Optional[EventEmitter] = None,
+    max_steps: int = 6,
+) -> dict[str, Any]:
+    """
+    Real multi-step tool-use loop: lets the agent search files, read real code,
+    and run strictly read-only SQL queries before giving a verified final answer.
+    """
+    rt = router.get_runtime_settings()
+    readonly_db_url = rt.get("readonly_db_url", "")
+
+    knowledge_txt = load_workspace_knowledge(workspace_root, cfg.resolved_knowledge_dir())
+    skills_txt = load_context_skills(cfg.resolved_skills_dir(), project["primary_stack"])
+    all_projects_summary = db.get_all_projects_context_summary() if project.get("is_default") else ""
+    history = db.list_chat_messages(project_id=project["id"], limit=8)
+    history_txt = "\n".join(f"{m['sender']}: {m['content'][:500]}" for m in history[:-1])
+
+    base_context = (
+        f"Active Project: {project['name']} (is_default={project.get('is_default', False)})\n"
+        f"Project Scope: {project.get('description') or 'Full workspace'}\n"
+        f"Workspace Root (contains all repos): {workspace_root}\n"
+        f"Read-Only DB Configured: {'YES' if bool(readonly_db_url) else 'NO'}\n"
+        + (f"\nSaved Project Context Notes:\n{project.get('context_notes')}\n" if project.get("context_notes") else "")
+        + (f"\nAll Logical Projects Summary:\n{all_projects_summary}\n" if all_projects_summary else "")
+        + (f"\nWorkspace Indexed Knowledge:\n{knowledge_txt}\n" if knowledge_txt else "")
+        + f"\nShared CRaSS Skills:\n{skills_txt}\n"
+        + (f"\nAdditional Evidence:\n{extra_context}\n" if extra_context else "")
+        + (f"\nRecent Conversation:\n{history_txt}\n" if history_txt else "")
+        + f"\nUser Request:\n{user_message}"
+    )
+
+    scratchpad: list[str] = []
+    tool_trace: list[dict[str, Any]] = []
+    last_resp: dict[str, Any] = {}
+
+    for step in range(1, max_steps + 1):
+        step_prompt = base_context
+        if scratchpad:
+            step_prompt += "\n\nTool Results Collected So Far:\n" + "\n\n".join(scratchpad)
+            if step == max_steps:
+                step_prompt += (
+                    "\n\nThis is your final step. Return ONLY {\"final_answer\": \"...\"} "
+                    "summarizing what you verified from the tool outputs above."
+                )
+
+        resp = await router.complete(
+            role=role,
+            system_prompt=AGENT_TOOLS_PROMPT,
+            prompt=step_prompt,
+            temperature=0.1,
+            max_tokens=1600,
+            project_id=project["id"],
+            require_private=require_private,
+        )
+        last_resp = resp
+        parsed = _extract_json(resp["content"])
+
+        if not isinstance(parsed, dict):
+            # Model returned plain text directly
+            return {
+                "answer": resp["content"].replace("\u2014", "-"),
+                "tool_trace": tool_trace,
+                "llm": resp,
+            }
+
+        if "final_answer" in parsed:
+            return {
+                "answer": str(parsed["final_answer"]).replace("\u2014", "-").strip(),
+                "tool_trace": tool_trace,
+                "llm": resp,
+            }
+
+        tool_name = str(parsed.get("tool") or "").strip()
+        args = parsed.get("args") if isinstance(parsed.get("args"), dict) else {}
+
+        if tool_name == "list_files":
+            subpath = str(args.get("subpath") or "")
+            await _emit_tool_event(
+                db, emit_cb, role.value, "listing_files",
+                f"Listing files in {subpath or 'workspace root'}", project["id"],
+            )
+            out = tool_list_files(workspace_root, subpath=subpath)
+        elif tool_name == "search_code":
+            q = str(args.get("query") or "")
+            sub = str(args.get("subpath") or "")
+            await _emit_tool_event(
+                db, emit_cb, role.value, "searching_code",
+                f"Searching codebase for '{q}'", project["id"],
+            )
+            out = tool_search_code(workspace_root, query=q, subpath=sub)
+        elif tool_name == "read_file":
+            fpath = str(args.get("path") or "")
+            s_line = int(args.get("start_line") or 1)
+            e_line = int(args.get("end_line") or 140)
+            await _emit_tool_event(
+                db, emit_cb, role.value, "reading_file",
+                f"Reading {fpath} (L{s_line}-L{e_line})", project["id"], file_path=fpath,
+            )
+            out = tool_read_file(workspace_root, path=fpath, start_line=s_line, end_line=e_line)
+        elif tool_name == "run_readonly_sql":
+            sql = str(args.get("query") or "")
+            await _emit_tool_event(
+                db, emit_cb, "debugger", "querying_db",
+                f"Running read-only SQL: {sql[:90]}", project["id"],
+            )
+            out = tool_run_readonly_sql(readonly_db_url, query=sql)
+        elif tool_name == "save_context":
+            note = str(args.get("note") or "").strip()
+            if note:
+                db.append_project_context_note(project["id"], note)
+                append_learned_skill(
+                    cfg.resolved_skills_dir(),
+                    title=project["name"],
+                    lesson=note,
+                    project_name=project["name"],
+                    stack=project["primary_stack"],
+                )
+            out = {"saved": bool(note), "note": note}
+        else:
+            # Unknown format -> treat content as final answer
+            return {
+                "answer": resp["content"].replace("\u2014", "-"),
+                "tool_trace": tool_trace,
+                "llm": resp,
+            }
+
+        compact_out = json.dumps(out, ensure_ascii=False)[:3500]
+        tool_trace.append({"step": step, "tool": tool_name, "args": args, "summary": compact_out[:240]})
+        scratchpad.append(f"[Step {step} Tool: {tool_name}({json.dumps(args)})]\n{compact_out}")
+
+    return {
+        "answer": (last_resp.get("content") or "Completed tool inspection.").replace("\u2014", "-"),
+        "tool_trace": tool_trace,
+        "llm": last_resp,
+    }
 
 
 async def handle_project_chat(
@@ -22,15 +217,19 @@ async def handle_project_chat(
     emit_cb: Optional[EventEmitter] = None,
 ) -> dict[str, Any]:
     """
-    Unified Project Context Chatbot:
-    - mode="chat": Context-aware conversation with full knowledge of the active project
-      (AGENTS.md, PROJECT_HANDBOOK.md, active tasks, repo health, and shared CRaSS skills).
-    - mode="debug": Runs live incident & DB-sync triage directly on the active project.
+    Unified Agentic Project Chatbot:
+    - mode="chat": Uses real tools (search_code, read_file, list_files, run_readonly_sql)
+      across ALL repos in the unified Workspace Root to answer with verified evidence.
+    - mode="debug": Runs deterministic log compression + DB/env drift check PLUS the
+      live agentic tool loop to investigate the real codebase and read-only DB.
     - mode="assign_task": Creates a tracked task and runs the full agent pipeline (no auto-commit).
     """
     project = db.get_project(project_id)
     if not project:
         raise ValueError(f"Project {project_id} not found")
+
+    rt = router.get_runtime_settings()
+    workspace_root = Path(project["path"] or rt["workspace_root"]).resolve()
 
     user_msg = db.add_chat_message(
         project_id=project_id,
@@ -40,45 +239,12 @@ async def handle_project_chat(
         content=message,
     )
 
-    if mode == "debug":
-        triage = await triage_incident(
-            db=db,
-            router=router,
-            symptom=message,
-            raw_logs=raw_logs,
-            environment="production",
-            project_id=project_id,
-            use_llm_diagnosis=True,
-            create_task=True,
-            require_private=require_private,
-        )
-        findings_txt = "\n".join(
-            f"- [{f['severity']}] {f['detail']}"
-            for f in (triage.get("repo_health") or {}).get("findings", [])
-        ) or "- No deterministic DB/env drift findings."
-        reply_text = (
-            f"Debug Triage ({triage['detected_kind']})\n\n"
-            f"Findings:\n{findings_txt}\n\n"
-            f"Recommended Checks:\n"
-            + "\n".join(f"- {c}" for c in triage["recommended_checks"])
-            + (f"\n\nDiagnosis:\n{triage['diagnosis']}" if triage.get("diagnosis") else "")
-        ).replace("\u2014", "-")
-        bot_msg = db.add_chat_message(
-            project_id=project_id,
-            sender="assistant",
-            role="debugger",
-            mode="debug",
-            content=reply_text,
-            metadata={"triage": triage},
-        )
-        return {"user_message": user_msg, "assistant_message": bot_msg, "triage": triage}
-
     if mode == "assign_task":
         created = db.create_task(
             project_id=project_id,
             title=message[:120],
             description=message,
-            acceptance_criteria="Follow project AGENTS.md, pass all quality gates, include tests, leave uncommitted on branch.",
+            acceptance_criteria="Follow project rules, pass all quality gates, include tests, leave uncommitted on branch.",
             task_type=TaskType.FEATURE.value,
             priority=2,
             assigned_role=AgentRole.SSE.value,
@@ -109,53 +275,83 @@ async def handle_project_chat(
         )
         return {"user_message": user_msg, "assistant_message": bot_msg, "pipeline": run_res}
 
-    # Standard context-aware project chat
-    project_path = Path(project["path"])
-    agents_md = (
-        (project_path / "AGENTS.md").read_text(encoding="utf-8", errors="replace")[:2200]
-        if (project_path / "AGENTS.md").exists()
-        else ""
-    )
-    handbook_md = (
-        (project_path / project["handbook_path"]).read_text(encoding="utf-8", errors="replace")[:2200]
-        if (project_path / project["handbook_path"]).exists()
-        else ""
-    )
-    skills_txt = load_context_skills(cfg.resolved_skills_dir(), project["primary_stack"])
-    health = inspect_repo_health(project_path)
-    recent_tasks = db.list_tasks(project_id=project_id)[:10]
-    history = db.list_chat_messages(project_id=project_id, limit=8)
-    history_txt = "\n".join(f"{m['sender']}: {m['content'][:400]}" for m in history[:-1])
+    if mode == "debug":
+        # Run deterministic repo/DB drift + log compression first (0 LLM tokens), then agentic tool investigation
+        triage = await triage_incident(
+            db=db,
+            router=router,
+            symptom=message,
+            raw_logs=raw_logs,
+            environment="production",
+            project_id=project_id,
+            use_llm_diagnosis=False,
+            create_task=True,
+            require_private=require_private,
+        )
+        extra = (
+            f"Detected Kind: {triage['detected_kind']}\n"
+            f"Compressed Logs:\n{triage['log_compression']['compressed_text']}\n"
+            f"Repo Health Findings: {json.dumps((triage.get('repo_health') or {}).get('findings', []))}"
+        )
+        agent_res = await _run_agentic_tool_chat(
+            db=db,
+            router=router,
+            cfg=cfg,
+            project=project,
+            workspace_root=workspace_root,
+            user_message=message,
+            role=AgentRole.DEBUGGER,
+            extra_context=extra,
+            require_private=require_private,
+            emit_cb=emit_cb,
+        )
+        triage["diagnosis"] = agent_res["answer"]
+        bot_msg = db.add_chat_message(
+            project_id=project_id,
+            sender="assistant",
+            role="debugger",
+            mode="debug",
+            content=agent_res["answer"],
+            metadata={
+                "provider": (agent_res.get("llm") or {}).get("provider"),
+                "tool_trace": agent_res["tool_trace"],
+                "triage": triage,
+            },
+        )
+        return {"user_message": user_msg, "assistant_message": bot_msg, "triage": triage}
 
-    resp = await router.complete(
+    # Standard mode="chat" with REAL codebase & read-only DB tools!
+    health = inspect_repo_health(workspace_root)
+    extra = f"Git Status: {health['git_status'] or 'clean'}"
+    agent_res = await _run_agentic_tool_chat(
+        db=db,
+        router=router,
+        cfg=cfg,
+        project=project,
+        workspace_root=workspace_root,
+        user_message=message,
         role=AgentRole.TECH_LEAD,
-        system_prompt=(
-            "You are the CRaSS Project Tech Lead & Assistant. You have full context of the user's "
-            "selected project, its handbook, git state, and shared CRaSS skills. "
-            "Never use em-dash characters. Be clear, practical, and concise."
-        ),
-        prompt=(
-            f"Project: {project['name']} ({project['primary_stack']}) at {project['path']}\n"
-            f"Git Status: {health['git_status'] or 'clean'}\n"
-            f"Active Tasks: {[(t['id'], t['title'], t['status']) for t in recent_tasks]}\n\n"
-            f"AGENTS.md:\n{agents_md}\n\n"
-            f"PROJECT_HANDBOOK.md:\n{handbook_md}\n\n"
-            f"Shared Skills:\n{skills_txt}\n\n"
-            f"Recent Chat:\n{history_txt}\n\n"
-            f"User Message:\n{message}"
-        ),
-        temperature=0.2,
-        max_tokens=1500,
-        project_id=project_id,
+        extra_context=extra,
         require_private=require_private,
+        emit_cb=emit_cb,
     )
-    reply_text = resp["content"].replace("\u2014", "-")
+    llm_meta = agent_res.get("llm") or {}
     bot_msg = db.add_chat_message(
         project_id=project_id,
         sender="assistant",
         role="tech_lead",
         mode="chat",
-        content=reply_text,
-        metadata={"provider": resp["provider"], "model": resp["model"], "cost_usd": resp["cost_usd"]},
+        content=agent_res["answer"],
+        metadata={
+            "provider": llm_meta.get("provider"),
+            "model": llm_meta.get("model"),
+            "cost_usd": llm_meta.get("cost_usd", 0.0),
+            "tool_trace": agent_res["tool_trace"],
+        },
     )
-    return {"user_message": user_msg, "assistant_message": bot_msg, "llm": resp}
+    return {
+        "user_message": user_msg,
+        "assistant_message": bot_msg,
+        "tool_trace": agent_res["tool_trace"],
+        "llm": llm_meta,
+    }

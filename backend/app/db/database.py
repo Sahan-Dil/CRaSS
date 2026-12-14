@@ -12,14 +12,17 @@ PRAGMA foreign_keys=ON;
 CREATE TABLE IF NOT EXISTS projects (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
-    path TEXT NOT NULL UNIQUE,
-    primary_stack TEXT NOT NULL DEFAULT 'unknown',
+    path TEXT NOT NULL,
+    primary_stack TEXT NOT NULL DEFAULT 'workspace',
     detected_tools_json TEXT NOT NULL DEFAULT '[]',
     package_manager TEXT NOT NULL DEFAULT 'unknown',
     gates_json TEXT NOT NULL DEFAULT '[]',
     default_branch TEXT NOT NULL DEFAULT 'main',
     handbook_path TEXT NOT NULL DEFAULT 'docs/PROJECT_HANDBOOK.md',
     agents_md_path TEXT NOT NULL DEFAULT 'AGENTS.md',
+    is_default INTEGER NOT NULL DEFAULT 0,
+    description TEXT NOT NULL DEFAULT '',
+    context_notes TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -166,6 +169,66 @@ class OfficeDB:
                     "ALTER TABLE tasks ADD COLUMN task_type TEXT NOT NULL DEFAULT 'feature'"
                 )
 
+            # Safe migration for projects table: add is_default, description, context_notes
+            # and rebuild table if old UNIQUE constraint on path exists so multiple logical
+            # projects (Default, Recordroom, Membership) can share the same Workspace Root.
+            proj_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(projects)").fetchall()
+            }
+            proj_sql_row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='projects'"
+            ).fetchone()
+            has_unique_path = bool(proj_sql_row and "path TEXT NOT NULL UNIQUE" in (proj_sql_row["sql"] or ""))
+
+            if has_unique_path:
+                conn.execute("PRAGMA foreign_keys=OFF;")
+                conn.execute(
+                    """
+                    CREATE TABLE projects_v2 (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        name TEXT NOT NULL,
+                        path TEXT NOT NULL,
+                        primary_stack TEXT NOT NULL DEFAULT 'workspace',
+                        detected_tools_json TEXT NOT NULL DEFAULT '[]',
+                        package_manager TEXT NOT NULL DEFAULT 'unknown',
+                        gates_json TEXT NOT NULL DEFAULT '[]',
+                        default_branch TEXT NOT NULL DEFAULT 'main',
+                        handbook_path TEXT NOT NULL DEFAULT 'docs/PROJECT_HANDBOOK.md',
+                        agents_md_path TEXT NOT NULL DEFAULT 'AGENTS.md',
+                        is_default INTEGER NOT NULL DEFAULT 0,
+                        description TEXT NOT NULL DEFAULT '',
+                        context_notes TEXT NOT NULL DEFAULT '',
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT INTO projects_v2 (
+                        id, name, path, primary_stack, detected_tools_json, package_manager,
+                        gates_json, default_branch, handbook_path, agents_md_path,
+                        is_default, description, context_notes, created_at, updated_at
+                    )
+                    SELECT
+                        id, name, path, primary_stack, detected_tools_json, package_manager,
+                        gates_json, default_branch, handbook_path, agents_md_path,
+                        0, '', '', created_at, updated_at
+                    FROM projects
+                    """
+                )
+                conn.execute("DROP TABLE projects")
+                conn.execute("ALTER TABLE projects_v2 RENAME TO projects")
+                conn.execute("PRAGMA foreign_keys=ON;")
+            else:
+                if "is_default" not in proj_cols:
+                    conn.execute("ALTER TABLE projects ADD COLUMN is_default INTEGER NOT NULL DEFAULT 0")
+                if "description" not in proj_cols:
+                    conn.execute("ALTER TABLE projects ADD COLUMN description TEXT NOT NULL DEFAULT ''")
+                if "context_notes" not in proj_cols:
+                    conn.execute("ALTER TABLE projects ADD COLUMN context_notes TEXT NOT NULL DEFAULT ''")
+
     # ---- Runtime Settings (Persists Google One Pro toggle, caps, etc.) ----
 
     def get_setting(self, key: str, default: Any = None) -> Any:
@@ -304,6 +367,9 @@ class OfficeDB:
             "default_branch": row["default_branch"],
             "handbook_path": row["handbook_path"],
             "agents_md_path": row["agents_md_path"],
+            "is_default": bool(row["is_default"]),
+            "description": row["description"],
+            "context_notes": row["context_notes"],
             "vscode_uri": path_to_vscode_uri(row["path"]),
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
@@ -318,28 +384,40 @@ class OfficeDB:
         package_manager: str,
         gates: list[dict[str, Any]],
         default_branch: str,
+        is_default: bool = False,
+        description: str = "",
     ) -> dict[str, Any]:
         now = utc_now()
         norm_path = str(Path(path).resolve())
         with self.connect() as conn:
-            existing = conn.execute(
-                "SELECT id FROM projects WHERE path = ?", (norm_path,)
-            ).fetchone()
+            if is_default:
+                existing = conn.execute(
+                    "SELECT id FROM projects WHERE is_default = 1 LIMIT 1"
+                ).fetchone()
+            else:
+                existing = conn.execute(
+                    "SELECT id FROM projects WHERE LOWER(name) = LOWER(?) AND is_default = 0",
+                    (name,),
+                ).fetchone()
             if existing:
                 conn.execute(
                     """
                     UPDATE projects
-                    SET name=?, primary_stack=?, detected_tools_json=?, package_manager=?,
-                        gates_json=?, default_branch=?, updated_at=?
+                    SET name=?, path=?, primary_stack=?, detected_tools_json=?, package_manager=?,
+                        gates_json=?, default_branch=?, description=CASE WHEN ? != '' THEN ? ELSE description END,
+                        updated_at=?
                     WHERE id=?
                     """,
                     (
                         name,
+                        norm_path,
                         primary_stack,
                         json.dumps(detected_tools),
                         package_manager,
                         json.dumps(gates),
                         default_branch,
+                        description,
+                        description,
                         now,
                         existing["id"],
                     ),
@@ -350,8 +428,8 @@ class OfficeDB:
                     """
                     INSERT INTO projects (
                         name, path, primary_stack, detected_tools_json, package_manager,
-                        gates_json, default_branch, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        gates_json, default_branch, is_default, description, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         name,
@@ -361,6 +439,8 @@ class OfficeDB:
                         package_manager,
                         json.dumps(gates),
                         default_branch,
+                        1 if is_default else 0,
+                        description,
                         now,
                         now,
                     ),
@@ -369,10 +449,65 @@ class OfficeDB:
             row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
             return self._row_to_project(row)
 
+    def ensure_default_project(
+        self,
+        workspace_root: str,
+        primary_stack: str = "multi-repo",
+        detected_tools: list[str] | None = None,
+    ) -> dict[str, Any]:
+        return self.upsert_project(
+            name="All Projects (Default)",
+            path=workspace_root,
+            primary_stack=primary_stack,
+            detected_tools=detected_tools or ["Unified Workspace"],
+            package_manager="multi",
+            gates=[],
+            default_branch="main",
+            is_default=True,
+            description="Master context across all repos and logical projects in this workspace.",
+        )
+
+    def append_project_context_note(self, project_id: int, note: str) -> Optional[dict[str, Any]]:
+        clean_note = note.replace("\u2014", "-").strip()
+        if not clean_note:
+            return self.get_project(project_id)
+        now = utc_now()
+        with self.connect() as conn:
+            row = conn.execute("SELECT context_notes FROM projects WHERE id = ?", (project_id,)).fetchone()
+            if not row:
+                return None
+            existing = (row["context_notes"] or "").strip()
+            updated = f"{existing}\n- {clean_note}".strip()
+            conn.execute(
+                "UPDATE projects SET context_notes = ?, updated_at = ? WHERE id = ?",
+                (updated[-4000:], now, project_id),
+            )
+            new_row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+            return self._row_to_project(new_row)
+
     def list_projects(self) -> list[dict[str, Any]]:
         with self.connect() as conn:
-            rows = conn.execute("SELECT * FROM projects ORDER BY updated_at DESC").fetchall()
+            rows = conn.execute(
+                "SELECT * FROM projects ORDER BY is_default DESC, updated_at DESC"
+            ).fetchall()
             return [self._row_to_project(r) for r in rows]
+
+    def get_all_projects_context_summary(self) -> str:
+        """Builds a compact master summary of ALL logical projects for the Default Project."""
+        projects = self.list_projects()
+        lines: list[str] = []
+        for p in projects:
+            if p["is_default"]:
+                continue
+            tasks = self.list_tasks(project_id=p["id"])[:5]
+            task_str = ", ".join(f"#{t['id']} {t['title']} ({t['status']})" for t in tasks) or "no tasks yet"
+            lines.append(f"### Logical Project: {p['name']}")
+            if p["description"]:
+                lines.append(f"- Scope: {p['description']}")
+            lines.append(f"- Active Tasks: {task_str}")
+            if p["context_notes"]:
+                lines.append(f"- Saved Context:\n{p['context_notes'][:800]}")
+        return "\n".join(lines).strip()
 
     def get_project(self, project_id: int) -> Optional[dict[str, Any]]:
         with self.connect() as conn:

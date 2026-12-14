@@ -112,23 +112,22 @@ export function App() {
     }
   };
 
-  const handleCreateProject = async (name: string, rootPath?: string) => {
+  const handleIndexWorkspace = async () => {
     try {
-      const created = await api.createWorkspaceProject(name, rootPath);
+      const res = await api.indexWorkspace();
       await refreshCore();
-      setSelectedProjectId(created.id);
-      notify(`Project '${created.name}' added (root: ${created.path}).`);
+      notify(`Indexed ${res.repos_count} repos and updated workspace knowledge & skills.`);
     } catch (err) {
       notify(String(err), true);
     }
   };
 
-  const handleAttachFolder = async (folderPath: string) => {
+  const handleCreateProject = async (name: string, description: string) => {
     try {
-      const proj = await api.registerExistingProject(folderPath, true);
+      const created = await api.createWorkspaceProject(name, description);
       await refreshCore();
-      setSelectedProjectId(proj.id);
-      notify(`Attached existing project '${proj.name}'.`);
+      setSelectedProjectId(created.id);
+      notify(`Created logical project '${created.name}' on shared workspace.`);
     } catch (err) {
       notify(String(err), true);
     }
@@ -178,8 +177,8 @@ export function App() {
         providerStatus={providerStatus}
         onSelectProject={setSelectedProjectId}
         onChangeWorkspace={handleChangeWorkspace}
+        onIndexWorkspace={handleIndexWorkspace}
         onCreateProject={handleCreateProject}
-        onAttachFolder={handleAttachFolder}
         onToggleSetting={handleToggleSetting}
         onRefresh={() => {
           void refreshCore();

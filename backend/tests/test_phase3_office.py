@@ -99,27 +99,26 @@ def test_workspace_multi_project_creation_and_shared_skills(office_env) -> None:
     (multi / "ml").mkdir(parents=True)
     (multi / "ml" / "requirements.txt").write_text("fastapi\ntorch\n", encoding="utf-8")
 
-    # Create/register projects without selecting any language and NEVER creating a Git repo
+    # Create logical projects on the SAME workspace root (never runs git init or boilerplate)
     p1 = client.post(
         "/api/workspace/create-project",
-        json={"name": "ClientPlatform"},
+        json={"name": "Recordroom", "description": "Document archival module"},
     )
     p2 = client.post(
         "/api/workspace/create-project",
-        json={"name": "Empty New Project"},
+        json={"name": "Membership", "description": "Member onboarding module"},
     )
     assert p1.status_code == 200
     assert p2.status_code == 200
-    assert p1.json()["primary_stack"] == "multi-repo"
-    assert "Next.js" in p1.json()["detected_tools"]
-    assert "Python" in p1.json()["detected_tools"]
-    # Strict rule: creating a project must NEVER run git init or create boilerplate
-    assert not (Path(p1.json()["path"]) / ".git").exists()
-    assert not (Path(p2.json()["path"]) / ".git").exists()
+    assert Path(p1.json()["path"]) == ws_root.resolve()
+    assert Path(p2.json()["path"]) == ws_root.resolve()
+    assert not (ws_root / ".git").exists()
 
     ws = client.get("/api/workspace").json()
-    assert len(ws["directories"]) == 2
-    assert len(ws["registered_projects"]) == 2
+    assert len(ws["directories"]) == 1  # ClientPlatform repo folder inside root
+    # Includes pinned Default Master Project + Recordroom + Membership
+    assert len(ws["registered_projects"]) == 3
+    assert ws["registered_projects"][0]["is_default"] is True
 
     # Shared skills API
     skills = client.get("/api/skills").json()

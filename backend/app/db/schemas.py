@@ -54,6 +54,9 @@ class ProjectOut(BaseModel):
     default_branch: str
     handbook_path: str
     agents_md_path: str
+    is_default: bool = False
+    description: str = ""
+    context_notes: str = ""
     vscode_uri: str
     created_at: str
     updated_at: str
@@ -133,6 +136,7 @@ class RouterSettingsUpdate(BaseModel):
     max_task_cloud_tokens: Optional[int] = Field(default=None, ge=1000, le=5_000_000)
     compress_logs_with_tier1: Optional[bool] = None
     workspace_root: Optional[str] = None
+    readonly_db_url: Optional[str] = None
 
 
 class RouterCompleteRequest(BaseModel):
@@ -174,9 +178,13 @@ class WorkspaceSelectRequest(BaseModel):
 
 class WorkspaceProjectCreateRequest(BaseModel):
     name: str = Field(..., min_length=2, max_length=80)
+    description: str = Field(
+        default="",
+        description="Short scope of this logical project inside the shared workspace (e.g. Recordroom module).",
+    )
     path: Optional[str] = Field(
         default=None,
-        description="Optional explicit root directory path; defaults to <workspace_root>/<name>.",
+        description="Optional override path; defaults to the shared Workspace Root.",
     )
     scaffold_docs: bool = Field(
         default=False,
