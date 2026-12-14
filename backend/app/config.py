@@ -27,7 +27,10 @@ class Settings(BaseSettings):
     enable_google_one_pro: bool = True
     prefer_free_tier: bool = True
 
-    # Claude Code Pro CLI & optional Anthropic API
+    # Pro CLI settings (uses your local Google One Pro `agy` & Claude Pro `claude` logins)
+    agy_cli: str = "agy"
+    agy_pro_model: str = "gemini-4-neon-high"
+    agy_fast_model: str = "gemini-4-neon-medium"
     claude_code_cli: str = "claude"
     claude_code_max_turns: int = 3
     anthropic_api_key: str = ""

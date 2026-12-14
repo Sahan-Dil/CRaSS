@@ -1,9 +1,11 @@
 import asyncio
 import importlib.util
 import json
+import os
 import shutil
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Optional
 
 import httpx
@@ -11,6 +13,26 @@ import httpx
 from app.config import Settings
 from app.db.database import OfficeDB
 from app.db.schemas import AgentRole
+
+
+def _find_cli_binary(name: str) -> Optional[str]:
+    """Finds `agy` or `claude` on PATH or standard Windows user install locations."""
+    found = shutil.which(name)
+    if found:
+        return found
+    low = name.lower()
+    candidates: list[Path] = []
+    if low in ("agy", "agy.exe"):
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        if local_app:
+            candidates.append(Path(local_app) / "agy" / "bin" / "agy.exe")
+    elif low in ("claude", "claude.exe"):
+        home = Path.home()
+        candidates.append(home / ".local" / "bin" / "claude.exe")
+    for c in candidates:
+        if c.exists() and c.is_file():
+            return str(c)
+    return None
 
 
 class RouterError(RuntimeError):
@@ -44,7 +66,7 @@ class ProviderSpec:
 
     def is_configured(self) -> bool:
         if self.kind == "antigravity_sdk":
-            if shutil.which("agy") is not None:
+            if _find_cli_binary(self.base_url) is not None:
                 return True
             try:
                 return (
@@ -54,7 +76,7 @@ class ProviderSpec:
             except ModuleNotFoundError:
                 return False
         if self.kind == "claude_code_cli":
-            return shutil.which(self.base_url) is not None
+            return _find_cli_binary(self.base_url) is not None
         if self.kind == "ollama_local":
             return bool(self.base_url)
         return bool(self.api_key)
@@ -126,12 +148,24 @@ class MultiProviderRouter:
             ),
             "antigravity_pro": ProviderSpec(
                 id="antigravity_pro",
-                display_name="Google One Pro (Antigravity Package)",
+                display_name="Google One Pro (Antigravity Neon High)",
                 kind="antigravity_sdk",
                 tier="flagship",
                 is_private=True,
-                base_url="agy",
-                model=c.gemini_free_model,
+                base_url=c.agy_cli,
+                model=c.agy_pro_model,
+                api_key=c.gemini_api_key,
+                input_cost_per_1m=0.0,
+                output_cost_per_1m=0.0,
+            ),
+            "antigravity_fast": ProviderSpec(
+                id="antigravity_fast",
+                display_name="Google One Pro (Antigravity Neon Medium)",
+                kind="antigravity_sdk",
+                tier="flagship",
+                is_private=True,
+                base_url=c.agy_cli,
+                model=c.agy_fast_model,
                 api_key=c.gemini_api_key,
                 input_cost_per_1m=0.0,
                 output_cost_per_1m=0.0,
@@ -306,16 +340,24 @@ class MultiProviderRouter:
                 "deepseek_fast",
                 "ollama_local",
             ])
-        elif role_val in ("se", "qa"):
+        elif role_val == "se":
             order = []
-            if rt["prefer_free_tier"] and not require_private:
-                order.extend(["nvidia_nim", "gemini_strong", "openrouter_strong_free", "gemini_free", "openrouter_free", "groq_free"])
-            order.extend(["deepseek_fast", "openai_fast", "openrouter_paid"])
             if rt["enable_claude_code_pro"]:
                 order.append("claude_code_pro")
             if rt["enable_google_one_pro"]:
-                order.append("antigravity_pro")
-            order.append("ollama_local")
+                order.extend(["antigravity_pro", "antigravity_fast"])
+            if rt["prefer_free_tier"] and not require_private:
+                order.extend(["nvidia_nim", "gemini_strong", "openrouter_strong_free", "gemini_free", "openrouter_free", "groq_free"])
+            order.extend(["deepseek_fast", "openai_fast", "openrouter_paid", "ollama_local"])
+        elif role_val == "qa":
+            order = []
+            if rt["enable_claude_code_pro"]:
+                order.append("claude_code_pro")
+            if rt["enable_google_one_pro"]:
+                order.extend(["antigravity_fast", "antigravity_pro"])
+            if rt["prefer_free_tier"] and not require_private:
+                order.extend(["nvidia_nim", "gemini_strong", "openrouter_strong_free", "gemini_free", "openrouter_free", "groq_free"])
+            order.extend(["deepseek_fast", "openai_fast", "openrouter_paid", "ollama_local"])
         else:  # documenter / log compression / lightweight tasks
             order = []
             if not require_private:
@@ -343,7 +385,7 @@ class MultiProviderRouter:
             enabled = True
             if pid == "claude_code_pro" and not rt["enable_claude_code_pro"]:
                 enabled = False
-            if pid == "antigravity_pro" and not rt["enable_google_one_pro"]:
+            if pid in ("antigravity_pro", "antigravity_fast") and not rt["enable_google_one_pro"]:
                 enabled = False
             providers.append(
                 {
@@ -399,9 +441,9 @@ class MultiProviderRouter:
         self, spec: ProviderSpec, system_prompt: str, prompt: str
     ) -> dict[str, Any]:
         """Headless Claude Code Pro CLI adapter (`claude -p ... --output-format json`)."""
-        cli = shutil.which(spec.base_url)
+        cli = _find_cli_binary(spec.base_url)
         if not cli:
-            raise RouterError("Claude Code CLI ('claude') not found on PATH.")
+            raise RouterError("Claude Code CLI ('claude') not found.")
         combined = f"System Instructions:\n{system_prompt}\n\nRequest:\n{prompt}"
         proc = await asyncio.create_subprocess_exec(
             cli,
@@ -416,7 +458,7 @@ class MultiProviderRouter:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=90.0)
+        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=120.0)
         stdout = stdout_b.decode("utf-8", errors="replace").strip()
         stderr = stderr_b.decode("utf-8", errors="replace").strip()
         if proc.returncode != 0:
@@ -477,31 +519,59 @@ class MultiProviderRouter:
     ) -> dict[str, Any]:
         """
         Antigravity / Google One Pro adapter:
-        1. Uses installed `agy` CLI subscription session when available on PATH.
-        2. Otherwise uses `google-antigravity` Python SDK with free GEMINI_API_KEY.
+        1. Uses installed `agy` CLI (`agy -p ... --output-format json --model <neon>`)
+           signed directly into your Google One Pro subscription.
+        2. Fallback: `google-antigravity` Python SDK using strong free Gemini model (never flash-lite).
         """
-        agy_cli = shutil.which("agy")
+        agy_cli = _find_cli_binary(spec.base_url)
         if agy_cli:
             combined = f"System Instructions:\n{system_prompt}\n\nRequest:\n{prompt}"
             proc = await asyncio.create_subprocess_exec(
                 agy_cli,
                 "-p",
                 combined,
+                "--output-format",
+                "json",
+                "--disable-slash-commands",
+                "--model",
+                spec.model,
+                "--print-timeout",
+                "120s",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
-            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=90.0)
+            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=135.0)
             stdout = stdout_b.decode("utf-8", errors="replace").strip()
             stderr = stderr_b.decode("utf-8", errors="replace").strip()
             if proc.returncode == 0 and stdout:
+                text = stdout
+                in_tok = max(1, len(combined) // 4)
+                out_tok = max(1, len(stdout) // 4)
+                try:
+                    # Parse last JSON object line in case CLI emitted progress notices
+                    json_line = next(
+                        (ln for ln in reversed(stdout.splitlines()) if ln.strip().startswith("{")),
+                        stdout,
+                    )
+                    parsed = json.loads(json_line)
+                    if isinstance(parsed, dict):
+                        if parsed.get("status") not in (None, "SUCCESS"):
+                            raise RouterError(f"agy status={parsed.get('status')}: {parsed.get('error', '')}")
+                        text = str(parsed.get("response") or parsed.get("result") or stdout).strip()
+                        usage = parsed.get("usage") or {}
+                        if usage.get("input_tokens"):
+                            in_tok = int(usage["input_tokens"])
+                        if usage.get("output_tokens"):
+                            out_tok = int(usage["output_tokens"])
+                except json.JSONDecodeError:
+                    pass
                 return {
-                    "content": stdout,
-                    "prompt_tokens": max(1, len(combined) // 4),
-                    "completion_tokens": max(1, len(stdout) // 4),
+                    "content": text,
+                    "prompt_tokens": in_tok,
+                    "completion_tokens": out_tok,
                 }
-            # If agy CLI didn't succeed, fall through to SDK if available
             if not spec.api_key:
-                raise RouterError(f"agy CLI failed (code {proc.returncode}): {stderr or stdout[:200]}")
+                raise RouterError(f"agy CLI failed (code {proc.returncode}): {stderr or stdout[:220]}")
 
         try:
             has_sdk = importlib.util.find_spec("google.antigravity") is not None
@@ -509,7 +579,7 @@ class MultiProviderRouter:
             has_sdk = False
         if not has_sdk or not spec.api_key:
             raise RouterError(
-                "Antigravity CLI ('agy') not on PATH and SDK fallback needs GEMINI_API_KEY; falling back to free pool."
+                "Antigravity CLI ('agy') failed/unavailable and SDK fallback needs GEMINI_API_KEY."
             )
 
         from google.antigravity import Agent, LocalAgentConfig  # type: ignore
@@ -517,7 +587,7 @@ class MultiProviderRouter:
         config = LocalAgentConfig(
             system_instructions=system_prompt,
             api_key=spec.api_key,
-            model=spec.model,
+            model=self.cfg.gemini_strong_model,
         )
         chunks: list[str] = []
         async with Agent(config) as agent:

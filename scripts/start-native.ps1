@@ -10,6 +10,9 @@ $FrontendDir = Join-Path $RepoRoot "frontend"
 $FrontendDist = Join-Path $FrontendDir "dist\index.html"
 $VenvPython = Join-Path $BackendDir ".venv\Scripts\python.exe"
 
+# Ensure freshly installed agy (Google One Pro) & claude (Claude Code Pro) CLIs are always on PATH
+$env:Path = "$env:LOCALAPPDATA\agy\bin;$env:USERPROFILE\.local\bin;$env:Path"
+
 if (-not (Test-Path (Join-Path $RepoRoot ".env"))) {
     Copy-Item (Join-Path $RepoRoot ".env.example") (Join-Path $RepoRoot ".env")
     Write-Host "[CRaSS] Created .env from .env.example. Add free/paid API keys or Pro toggles anytime." -ForegroundColor Yellow
