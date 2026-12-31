@@ -399,3 +399,118 @@ def _format_review_markdown(pr_number: int, review: dict[str, Any]) -> str:
         for item in improvements:
             lines.append(f"- {str(item).replace(chr(0x2014), '-')}")
     return "\n".join(lines).strip()
+
+
+# ------------------------------------------------------------------------------
+# Branching, Live Issue Status/Time Updates, and Test-Branch Deployment
+# ------------------------------------------------------------------------------
+
+
+def sanitize_branch_name(name: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9/_-]+", "-", (name or "").strip()).strip("-/")
+    cleaned = re.sub(r"-{2,}", "-", cleaned)
+    return cleaned[:72] or "feat/crass-task"
+
+
+def checkout_or_create_branch(
+    repo_path: Path,
+    branch_name: str,
+    base_branch: str = "",
+) -> dict[str, Any]:
+    """
+    Safely switches to an existing branch or creates a new branch from the current HEAD
+    (or specified base_branch if clean). Never discards uncommitted work.
+    """
+    safe_branch = sanitize_branch_name(branch_name)
+    current = _run_cmd(repo_path, ["git", "rev-parse", "--abbrev-ref", "HEAD"])
+    if current == safe_branch:
+        return {"branch": safe_branch, "created": False, "previous_branch": current}
+
+    # Check if local branch already exists
+    exists = True
+    try:
+        _run_cmd(repo_path, ["git", "show-ref", "--verify", f"refs/heads/{safe_branch}"])
+    except GitHubOpsError:
+        exists = False
+
+    if exists:
+        _run_cmd(repo_path, ["git", "checkout", safe_branch])
+        return {"branch": safe_branch, "created": False, "previous_branch": current}
+
+    if base_branch.strip() and base_branch.strip() != current:
+        # Only branch from explicit base_branch if ref exists
+        try:
+            _run_cmd(repo_path, ["git", "rev-parse", "--verify", base_branch.strip()])
+            _run_cmd(repo_path, ["git", "checkout", "-b", safe_branch, base_branch.strip()])
+            return {"branch": safe_branch, "created": True, "previous_branch": current}
+        except GitHubOpsError:
+            pass
+
+    _run_cmd(repo_path, ["git", "checkout", "-b", safe_branch])
+    return {"branch": safe_branch, "created": True, "previous_branch": current}
+
+
+def comment_github_issue(repo_path: Path, issue_number: int, body: str) -> dict[str, Any]:
+    """Posts a live progress / time-tracking comment on an existing GitHub issue/card."""
+    gh = _ensure_gh()
+    clean_body = body.replace("\u2014", "-").strip()
+    out = _run_cmd(repo_path, [gh, "issue", "comment", str(issue_number), "--body", clean_body])
+    return {"issue_number": issue_number, "commented": True, "output": out}
+
+
+def deploy_to_test_branch(
+    repo_path: Path,
+    feature_branch: str,
+    test_branch: str = "test",
+    push: bool = False,
+) -> dict[str, Any]:
+    """
+    Merges the committed feature_branch into `test_branch` (creating `test_branch` if missing),
+    optionally pushes `test_branch` to origin, and returns back to `feature_branch`.
+    Refuses if working tree has uncommitted changes to prevent accidental data loss.
+    """
+    status = _run_cmd(repo_path, ["git", "status", "--porcelain"])
+    if status.strip():
+        raise GitHubOpsError(
+            "Working tree has uncommitted changes. Commit your reviewed changes before deploying to the test branch."
+        )
+
+    src_branch = feature_branch.strip() or _run_cmd(repo_path, ["git", "rev-parse", "--abbrev-ref", "HEAD"])
+    target_branch = sanitize_branch_name(test_branch or "test")
+
+    # Ensure target test branch exists
+    has_target = True
+    try:
+        _run_cmd(repo_path, ["git", "show-ref", "--verify", f"refs/heads/{target_branch}"])
+    except GitHubOpsError:
+        has_target = False
+
+    if has_target:
+        _run_cmd(repo_path, ["git", "checkout", target_branch])
+    else:
+        _run_cmd(repo_path, ["git", "checkout", "-b", target_branch])
+
+    try:
+        merge_out = _run_cmd(
+            repo_path,
+            ["git", "merge", "--no-ff", src_branch, "-m", f"deploy({target_branch}): merge {src_branch}"],
+            timeout=60,
+        )
+        pushed = False
+        if push:
+            _run_cmd(repo_path, ["git", "push", "-u", "origin", target_branch], timeout=60)
+            pushed = True
+    finally:
+        # Always return cleanly to the developer's feature branch
+        try:
+            _run_cmd(repo_path, ["git", "checkout", src_branch])
+        except Exception:
+            pass
+
+    return {
+        "deployed": True,
+        "source_branch": src_branch,
+        "test_branch": target_branch,
+        "pushed": pushed,
+        "output": merge_out[:400],
+    }

@@ -202,8 +202,56 @@ class SkillAppendRequest(BaseModel):
 
 class ProjectChatRequest(BaseModel):
     message: str = Field(..., min_length=1)
-    mode: Literal["chat", "debug", "assign_task"] = "chat"
+    mode: Literal["chat", "debug", "assign_task", "plan_workflow"] = "chat"
     raw_logs: str = ""
+    require_private: bool = False
+
+
+class WorkflowPlanRequest(BaseModel):
+    goal: str = Field(..., min_length=2)
+    require_private: bool = False
+    preferred_engine: Literal["auto", "agy", "claude", "free"] = "auto"
+
+
+class WorkflowExecuteRequest(BaseModel):
+    create_branch: bool = True
+    feature_branch: Optional[str] = None
+    target_repo: Optional[str] = None
+    create_github_card: bool = False
+    track_time: bool = True
+    auto_update_skills: bool = True
+    deploy_to_test_branch: bool = False
+    test_branch: str = "test"
+    open_pr_to_prod: bool = False
+    prod_branch: str = "main"
+    preferred_engine: Literal["auto", "agy", "claude", "free"] = "auto"
+    require_private: bool = False
+    stages_override: Optional[list[dict[str, Any]]] = None
+
+
+class WorkflowDeployTestRequest(BaseModel):
+    test_branch: str = "test"
+    push: bool = False
+
+
+class WorkflowOpenPRRequest(BaseModel):
+    base_branch: str = "main"
+    title: Optional[str] = None
+    body: Optional[str] = None
+    draft: bool = False
+    push_branch_first: bool = True
+
+
+class MCPServerAddRequest(BaseModel):
+    target_cli: Literal["agy", "claude"] = "agy"
+    name: str = Field(..., min_length=1, max_length=80)
+    command_or_url: str = Field(..., min_length=1)
+    args: list[str] = Field(default_factory=list)
+    transport: Literal["stdio", "http", "sse"] = "stdio"
+
+
+class ProjectSkillGenerateRequest(BaseModel):
+    topic: str = ""
     require_private: bool = False
 
 

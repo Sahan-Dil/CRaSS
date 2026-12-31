@@ -1,18 +1,21 @@
 import { useCallback, useEffect, useState } from "react";
-import { BookOpen, Building2, GitPullRequest, ListTodo } from "lucide-react";
+import { BookOpen, GitPullRequest, ListTodo, Plug, Workflow } from "lucide-react";
 import { api } from "./api";
 import { ChatPanel } from "./components/ChatPanel";
+import { ExtensionsPanel } from "./components/ExtensionsPanel";
 import { GitPanel } from "./components/GitPanel";
-import { OfficeFloorplan } from "./components/OfficeFloorplan";
 import { Sidebar } from "./components/Sidebar";
 import { SkillsPanel } from "./components/SkillsPanel";
 import { TasksPanel } from "./components/TasksPanel";
+import { WorkflowCanvas } from "./components/WorkflowCanvas";
 import type {
   AgentEvent,
   ChatMessage,
   ProviderStatusResponse,
+  RewindResult,
   RouterSettings,
   TaskItem,
+  WorkflowItem,
   WorkspaceState,
 } from "./types";
 
@@ -22,16 +25,18 @@ export function App() {
   const [providerStatus, setProviderStatus] = useState<ProviderStatusResponse | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [tasks, setTasks] = useState<TaskItem[]>([]);
+  const [workflows, setWorkflows] = useState<WorkflowItem[]>([]);
   const [events, setEvents] = useState<AgentEvent[]>([]);
   const [wsConnected, setWsConnected] = useState(false);
   const [sending, setSending] = useState(false);
+  const [executingWorkflowId, setExecutingWorkflowId] = useState<number | null>(null);
   const [showRightPanel, setShowRightPanel] = useState(true);
-  const [rightTab, setRightTab] = useState<"office" | "tasks" | "git" | "skills">("office");
+  const [rightTab, setRightTab] = useState<"flow" | "tasks" | "git" | "tools" | "skills">("flow");
   const [toast, setToast] = useState<{ msg: string; isError: boolean } | null>(null);
 
   const notify = useCallback((msg: string, isError = false) => {
     setToast({ msg, isError });
-    window.setTimeout(() => setToast(null), 4500);
+    window.setTimeout(() => setToast(null), 5000);
   }, []);
 
   const refreshCore = useCallback(async () => {
@@ -53,23 +58,29 @@ export function App() {
     }
   }, [notify]);
 
-  const refreshProjectData = useCallback(async (projectId: number | null) => {
-    if (!projectId) {
-      setMessages([]);
-      setTasks([]);
-      return;
-    }
-    try {
-      const [chat, taskList] = await Promise.all([
-        api.getChat(projectId),
-        api.getTasks(projectId),
-      ]);
-      setMessages(chat);
-      setTasks(taskList);
-    } catch (err) {
-      notify(String(err), true);
-    }
-  }, [notify]);
+  const refreshProjectData = useCallback(
+    async (projectId: number | null) => {
+      if (!projectId) {
+        setMessages([]);
+        setTasks([]);
+        setWorkflows([]);
+        return;
+      }
+      try {
+        const [chat, taskList, wfList] = await Promise.all([
+          api.getChat(projectId),
+          api.getTasks(projectId),
+          api.listWorkflows(projectId),
+        ]);
+        setMessages(chat);
+        setTasks(taskList);
+        setWorkflows(wfList);
+      } catch (err) {
+        notify(String(err), true);
+      }
+    },
+    [notify]
+  );
 
   useEffect(() => {
     void refreshCore();
@@ -79,7 +90,7 @@ export function App() {
     void refreshProjectData(selectedProjectId);
   }, [selectedProjectId, refreshProjectData]);
 
-  // Live WebSocket subscription for the Virtual Office Floorplan
+  // Live WebSocket subscription for Dynamic Workflows & Native Agent Stream
   useEffect(() => {
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
     const ws = new WebSocket(`${proto}//${window.location.host}/ws/events`);
@@ -91,7 +102,16 @@ export function App() {
         if (data.type === "snapshot" && Array.isArray(data.events)) {
           setEvents(data.events);
         } else if (data.type === "agent_event" && data.event) {
-          setEvents((prev) => [data.event as AgentEvent, ...prev].slice(0, 60));
+          setEvents((prev) => [data.event as AgentEvent, ...prev].slice(0, 80));
+        } else if (data.type === "workflow_update" && data.workflow) {
+          const incoming = data.workflow as WorkflowItem;
+          setWorkflows((prev) => {
+            const exists = prev.some((w) => w.id === incoming.id);
+            if (exists) {
+              return prev.map((w) => (w.id === incoming.id ? incoming : w));
+            }
+            return [incoming, ...prev];
+          });
         }
       } catch {
         // ignore malformed frames
@@ -146,22 +166,24 @@ export function App() {
 
   const handleSendChat = async (
     message: string,
-    mode: "chat" | "debug" | "assign_task",
+    mode: "chat" | "debug" | "assign_task" | "plan_workflow",
     rawLogs: string,
     requirePrivate: boolean
   ) => {
     if (!selectedProjectId) return;
     setSending(true);
-    if (mode === "assign_task") {
+    if (mode === "assign_task" || mode === "plan_workflow") {
       setShowRightPanel(true);
-      setRightTab("office");
+      setRightTab("flow");
     }
     try {
       await api.sendChat(selectedProjectId, message, mode, rawLogs, requirePrivate);
       await Promise.all([refreshProjectData(selectedProjectId), refreshCore()]);
-      if (mode === "assign_task") {
+      if (mode === "plan_workflow") {
+        notify("Dynamic workflow planned! Review stages & click Confirm & Execute.");
+      } else if (mode === "assign_task") {
         setRightTab("tasks");
-        notify("Task finished pipeline. Inspect uncommitted branch in VS Code!");
+        notify("Task finished. Inspect uncommitted changes in VS Code!");
       }
     } catch (err) {
       notify(String(err), true);
@@ -170,13 +192,44 @@ export function App() {
     }
   };
 
-  const handleRollbackTask = async (taskId: number) => {
+  const handleRewindChat = async (messageId: number): Promise<RewindResult | null> => {
+    if (!selectedProjectId) return null;
     try {
-      const res = await api.rollbackTask(taskId);
+      const res = await api.rewindChat(selectedProjectId, messageId);
       await Promise.all([refreshProjectData(selectedProjectId), refreshCore()]);
       notify(res.message);
+      return res;
     } catch (err) {
       notify(String(err), true);
+      return null;
+    }
+  };
+
+  const handleExecuteWorkflow = async (
+    workflowId: number,
+    options: {
+      create_branch: boolean;
+      feature_branch: string;
+      create_github_card: boolean;
+      track_time: boolean;
+      auto_update_skills: boolean;
+      preferred_engine: "auto" | "agy" | "claude" | "free";
+      require_private: boolean;
+    }
+  ) => {
+    setExecutingWorkflowId(workflowId);
+    setShowRightPanel(true);
+    setRightTab("flow");
+    try {
+      const res = await api.executeWorkflow(workflowId, options);
+      await Promise.all([refreshProjectData(selectedProjectId), refreshCore()]);
+      notify(
+        `Workflow #${workflowId} finished (${res.workflow.status}). ${res.written_files.length} file(s) ready for review.`
+      );
+    } catch (err) {
+      notify(String(err), true);
+    } finally {
+      setExecutingWorkflowId(null);
     }
   };
 
@@ -200,22 +253,25 @@ export function App() {
       <ChatPanel
         project={selectedProject}
         messages={messages}
+        workflows={workflows}
         sending={sending}
+        executingWorkflowId={executingWorkflowId}
         showRightPanel={showRightPanel}
         onToggleRightPanel={() => setShowRightPanel((s) => !s)}
         onSend={handleSendChat}
-        onRollbackTask={handleRollbackTask}
+        onRewindChat={handleRewindChat}
+        onExecuteWorkflow={handleExecuteWorkflow}
       />
 
       {showRightPanel && (
-        <section className="flex h-full w-96 shrink-0 flex-col border-l border-slate-800 bg-slate-900/70">
-          {/* Embedded Dashboard Tabs */}
-          <div className="flex border-b border-slate-800 p-2">
+        <section className="flex h-full w-[420px] shrink-0 flex-col border-l border-slate-800 bg-slate-900/70">
+          {/* Embedded Control Plane Tabs */}
+          <div className="flex gap-0.5 border-b border-slate-800 p-2">
             <TabButton
-              active={rightTab === "office"}
-              onClick={() => setRightTab("office")}
-              icon={<Building2 className="h-3.5 w-3.5" />}
-              label="Floor"
+              active={rightTab === "flow"}
+              onClick={() => setRightTab("flow")}
+              icon={<Workflow className="h-3.5 w-3.5" />}
+              label="Flow"
             />
             <TabButton
               active={rightTab === "tasks"}
@@ -230,6 +286,12 @@ export function App() {
               label="Git/PR"
             />
             <TabButton
+              active={rightTab === "tools"}
+              onClick={() => setRightTab("tools")}
+              icon={<Plug className="h-3.5 w-3.5" />}
+              label="Tools"
+            />
+            <TabButton
               active={rightTab === "skills"}
               onClick={() => setRightTab("skills")}
               icon={<BookOpen className="h-3.5 w-3.5" />}
@@ -238,8 +300,17 @@ export function App() {
           </div>
 
           <div className="min-h-0 flex-1 overflow-hidden p-3">
-            {rightTab === "office" && (
-              <OfficeFloorplan events={events} wsConnected={wsConnected} />
+            {rightTab === "flow" && (
+              <WorkflowCanvas
+                workflows={workflows}
+                events={events}
+                wsConnected={wsConnected}
+                onRefresh={async () => {
+                  await refreshProjectData(selectedProjectId);
+                  await refreshCore();
+                }}
+                onNotify={notify}
+              />
             )}
             {rightTab === "tasks" && (
               <TasksPanel
@@ -262,6 +333,7 @@ export function App() {
                 onNotify={notify}
               />
             )}
+            {rightTab === "tools" && <ExtensionsPanel onNotify={notify} />}
             {rightTab === "skills" && (
               <SkillsPanel project={selectedProject} onNotify={notify} />
             )}
@@ -299,7 +371,7 @@ function TabButton({
     <button
       type="button"
       onClick={onClick}
-      className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-medium transition ${
+      className={`flex flex-1 items-center justify-center gap-1 rounded-lg px-1 py-1.5 text-[11px] font-medium transition ${
         active
           ? "bg-indigo-600/25 text-indigo-200 ring-1 ring-indigo-500/40"
           : "text-slate-400 hover:bg-slate-800 hover:text-slate-200"

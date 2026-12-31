@@ -1,15 +1,18 @@
 import type {
   AgentEvent,
   ChatMessage,
+  ExtensionsOverview,
   GitHubIssueItem,
   GitHubPRItem,
   GitRepoInfo,
   PRReviewResult,
   Project,
   ProviderStatusResponse,
+  RewindResult,
   RouterSettings,
   SkillSummary,
   TaskItem,
+  WorkflowItem,
   WorkspaceState,
 } from "./types";
 
@@ -68,16 +71,21 @@ export const api = {
   sendChat: (
     projectId: number,
     message: string,
-    mode: "chat" | "debug" | "assign_task",
+    mode: "chat" | "debug" | "assign_task" | "plan_workflow",
     raw_logs = "",
     require_private = false
   ) =>
     req<{
       user_message: ChatMessage;
       assistant_message: ChatMessage;
+      workflow?: WorkflowItem;
     }>(`/api/projects/${projectId}/chat`, {
       method: "POST",
       body: JSON.stringify({ message, mode, raw_logs, require_private }),
+    }),
+  rewindChat: (projectId: number, messageId: number) =>
+    req<RewindResult>(`/api/projects/${projectId}/chat/${messageId}/rewind`, {
+      method: "POST",
     }),
 
   getTasks: (projectId?: number) =>
@@ -190,6 +198,91 @@ export const api = {
       {
         method: "POST",
         body: JSON.stringify({ repo, method, delete_branch }),
+      }
+    ),
+
+  // Phase 9: Dynamic Workflows, Pro Orchestrator, Extensions/MCP & Project Skills
+  listWorkflows: (projectId: number) =>
+    req<WorkflowItem[]>(`/api/projects/${projectId}/workflows`),
+  planWorkflow: (
+    projectId: number,
+    goal: string,
+    preferred_engine: "auto" | "agy" | "claude" | "free" = "auto",
+    require_private = false
+  ) =>
+    req<WorkflowItem>(`/api/projects/${projectId}/workflows/plan`, {
+      method: "POST",
+      body: JSON.stringify({ goal, preferred_engine, require_private }),
+    }),
+  executeWorkflow: (
+    workflowId: number,
+    options: {
+      create_branch?: boolean;
+      feature_branch?: string;
+      target_repo?: string;
+      create_github_card?: boolean;
+      track_time?: boolean;
+      auto_update_skills?: boolean;
+      preferred_engine?: "auto" | "agy" | "claude" | "free";
+      require_private?: boolean;
+    }
+  ) =>
+    req<{
+      workflow: WorkflowItem;
+      task: TaskItem | null;
+      written_files: string[];
+      updated_skills: string[];
+    }>(`/api/workflows/${workflowId}/execute`, {
+      method: "POST",
+      body: JSON.stringify(options),
+    }),
+  deployWorkflowTest: (workflowId: number, test_branch = "test", push = false) =>
+    req<{ deployed: boolean; source_branch: string; test_branch: string; pushed: boolean }>(
+      `/api/workflows/${workflowId}/deploy-test`,
+      {
+        method: "POST",
+        body: JSON.stringify({ test_branch, push }),
+      }
+    ),
+  openWorkflowPR: (
+    workflowId: number,
+    base_branch = "main",
+    title?: string,
+    draft = false
+  ) =>
+    req<{ number: number | null; url: string; title: string }>(
+      `/api/workflows/${workflowId}/open-pr`,
+      {
+        method: "POST",
+        body: JSON.stringify({ base_branch, title: title || null, draft, push_branch_first: true }),
+      }
+    ),
+  getExtensions: () => req<ExtensionsOverview>("/api/extensions"),
+  addMCPServer: (payload: {
+    target_cli: "agy" | "claude";
+    name: string;
+    command_or_url: string;
+    args: string[];
+    transport: "stdio" | "http" | "sse";
+  }) =>
+    req<{ added: boolean; cli: string; name: string; output: string }>("/api/extensions/mcp", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  removeMCPServer: (target_cli: "agy" | "claude", name: string) =>
+    req<{ removed: boolean }>(`/api/extensions/mcp/${target_cli}/${encodeURIComponent(name)}`, {
+      method: "DELETE",
+    }),
+  listProjectSkills: (projectId: number) =>
+    req<{ project_skills: SkillSummary[]; shared_skills: SkillSummary[] }>(
+      `/api/projects/${projectId}/skills`
+    ),
+  generateProjectSkill: (projectId: number, topic = "") =>
+    req<{ skill: SkillSummary; provider: string; content: string }>(
+      `/api/projects/${projectId}/skills/generate`,
+      {
+        method: "POST",
+        body: JSON.stringify({ topic }),
       }
     ),
 };

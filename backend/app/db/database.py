@@ -135,6 +135,33 @@ CREATE TABLE IF NOT EXISTS file_snapshots (
 );
 
 CREATE INDEX IF NOT EXISTS idx_snapshots_task ON file_snapshots(task_id);
+
+CREATE TABLE IF NOT EXISTS workflows (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL,
+    task_id INTEGER NULL,
+    chat_message_id INTEGER NULL,
+    title TEXT NOT NULL,
+    goal TEXT NOT NULL,
+    domain TEXT NOT NULL DEFAULT 'general',
+    engine TEXT NOT NULL DEFAULT 'auto',
+    status TEXT NOT NULL DEFAULT 'planned',
+    stages_json TEXT NOT NULL DEFAULT '[]',
+    git_plan_json TEXT NOT NULL DEFAULT '{}',
+    github_card_json TEXT NOT NULL DEFAULT '{}',
+    skills_plan_json TEXT NOT NULL DEFAULT '[]',
+    options_json TEXT NOT NULL DEFAULT '{}',
+    session_id TEXT NULL,
+    total_duration_sec REAL NOT NULL DEFAULT 0.0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    summary TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+    FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_workflows_project ON workflows(project_id, id DESC);
 """
 
 
@@ -766,6 +793,190 @@ class OfficeDB:
                 (project_id, limit),
             ).fetchall()
             return [self._row_to_chat(r) for r in reversed(rows)]
+
+    def get_chat_message(self, message_id: int) -> Optional[dict[str, Any]]:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM chat_messages WHERE id = ?", (message_id,)
+            ).fetchone()
+            return self._row_to_chat(row) if row else None
+
+    def list_chat_messages_from(self, project_id: int, from_message_id: int) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM chat_messages WHERE project_id = ? AND id >= ? ORDER BY id ASC",
+                (project_id, from_message_id),
+            ).fetchall()
+            return [self._row_to_chat(r) for r in rows]
+
+    def find_preceding_user_message(self, project_id: int, message_id: int) -> Optional[dict[str, Any]]:
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM chat_messages
+                WHERE project_id = ? AND id <= ? AND sender = 'user'
+                ORDER BY id DESC LIMIT 1
+                """,
+                (project_id, message_id),
+            ).fetchone()
+            return self._row_to_chat(row) if row else None
+
+    def delete_chat_messages_from(self, project_id: int, from_message_id: int) -> int:
+        with self.connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM chat_messages WHERE project_id = ? AND id >= ?",
+                (project_id, from_message_id),
+            )
+            return int(cur.rowcount)
+
+    # ---- Dynamic Workflows ----
+
+    @staticmethod
+    def _row_to_workflow(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "project_id": row["project_id"],
+            "task_id": row["task_id"],
+            "chat_message_id": row["chat_message_id"],
+            "title": row["title"],
+            "goal": row["goal"],
+            "domain": row["domain"],
+            "engine": row["engine"],
+            "status": row["status"],
+            "stages": json.loads(row["stages_json"]),
+            "git_plan": json.loads(row["git_plan_json"]),
+            "github_card": json.loads(row["github_card_json"]),
+            "skills_plan": json.loads(row["skills_plan_json"]),
+            "options": json.loads(row["options_json"]),
+            "session_id": row["session_id"],
+            "total_duration_sec": row["total_duration_sec"],
+            "total_tokens": row["total_tokens"],
+            "summary": row["summary"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def create_workflow(
+        self,
+        project_id: int,
+        title: str,
+        goal: str,
+        domain: str = "general",
+        engine: str = "auto",
+        stages: Optional[list[dict[str, Any]]] = None,
+        git_plan: Optional[dict[str, Any]] = None,
+        github_card: Optional[dict[str, Any]] = None,
+        skills_plan: Optional[list[str]] = None,
+        options: Optional[dict[str, Any]] = None,
+        chat_message_id: Optional[int] = None,
+        task_id: Optional[int] = None,
+    ) -> dict[str, Any]:
+        now = utc_now()
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO workflows (
+                    project_id, task_id, chat_message_id, title, goal, domain, engine,
+                    status, stages_json, git_plan_json, github_card_json, skills_plan_json,
+                    options_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'planned', ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    project_id,
+                    task_id,
+                    chat_message_id,
+                    title,
+                    goal,
+                    domain,
+                    engine,
+                    json.dumps(stages or []),
+                    json.dumps(git_plan or {}),
+                    json.dumps(github_card or {}),
+                    json.dumps(skills_plan or []),
+                    json.dumps(options or {}),
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM workflows WHERE id = ?", (cur.lastrowid,)).fetchone()
+            return self._row_to_workflow(row)
+
+    def get_workflow(self, workflow_id: int) -> Optional[dict[str, Any]]:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM workflows WHERE id = ?", (workflow_id,)).fetchone()
+            return self._row_to_workflow(row) if row else None
+
+    def list_workflows(self, project_id: int, limit: int = 25) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM workflows WHERE project_id = ? ORDER BY id DESC LIMIT ?",
+                (project_id, limit),
+            ).fetchall()
+            return [self._row_to_workflow(r) for r in rows]
+
+    def update_workflow(self, workflow_id: int, **fields: Any) -> Optional[dict[str, Any]]:
+        json_map = {
+            "stages": "stages_json",
+            "git_plan": "git_plan_json",
+            "github_card": "github_card_json",
+            "skills_plan": "skills_plan_json",
+            "options": "options_json",
+        }
+        scalar_allowed = {
+            "task_id",
+            "chat_message_id",
+            "title",
+            "goal",
+            "domain",
+            "engine",
+            "status",
+            "session_id",
+            "total_duration_sec",
+            "total_tokens",
+            "summary",
+        }
+        updates: list[str] = []
+        params: list[Any] = []
+        for k, v in fields.items():
+            if v is None:
+                continue
+            if k in json_map:
+                updates.append(f"{json_map[k]} = ?")
+                params.append(json.dumps(v))
+            elif k in scalar_allowed:
+                updates.append(f"{k} = ?")
+                params.append(v)
+        if not updates:
+            return self.get_workflow(workflow_id)
+        updates.append("updated_at = ?")
+        params.append(utc_now())
+        params.append(workflow_id)
+        with self.connect() as conn:
+            conn.execute(f"UPDATE workflows SET {', '.join(updates)} WHERE id = ?", params)
+            row = conn.execute("SELECT * FROM workflows WHERE id = ?", (workflow_id,)).fetchone()
+            return self._row_to_workflow(row) if row else None
+
+    def list_tasks_created_since(self, project_id: int, iso_timestamp: str) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM tasks WHERE project_id = ? AND created_at >= ? ORDER BY id DESC",
+                (project_id, iso_timestamp),
+            ).fetchall()
+            return [self._row_to_task(r) for r in rows]
+
+    def list_workflows_from_chat_or_time(
+        self, project_id: int, from_message_id: int, iso_timestamp: str
+    ) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM workflows
+                WHERE project_id = ? AND (chat_message_id >= ? OR created_at >= ?)
+                ORDER BY id DESC
+                """,
+                (project_id, from_message_id, iso_timestamp),
+            ).fetchall()
+            return [self._row_to_workflow(r) for r in rows]
 
     # ---- Surgical File Snapshots for Safe Multi-Repo Undo / Rollback ----
 

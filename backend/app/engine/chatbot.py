@@ -5,6 +5,7 @@ from typing import Any, Optional
 from app.config import Settings
 from app.db.database import OfficeDB
 from app.db.schemas import AgentRole, TaskType
+from app.engine.extensions import load_project_skills_context
 from app.engine.github_ops import (
     get_github_pr_diff,
     list_github_issues,
@@ -13,7 +14,9 @@ from app.engine.github_ops import (
 )
 from app.engine.indexer import load_workspace_knowledge
 from app.engine.pipeline import EventEmitter, _extract_json, run_task_pipeline
+from app.engine.pro_orchestrator import run_native_pro_agent, select_active_pro_engine
 from app.engine.skills import append_learned_skill, load_context_skills
+from app.engine.workflow_engine import plan_dynamic_workflow
 from app.engine.tools import (
     discover_repo_db_urls,
     tool_list_files,
@@ -87,9 +90,64 @@ async def _run_agentic_tool_chat(
     max_steps: int = 6,
 ) -> dict[str, Any]:
     """
-    Real multi-step tool-use loop: lets the agent search files, read real code,
-    and run strictly read-only SQL queries before giving a verified final answer.
+    Real multi-step tool-use loop:
+    - When Google One Pro (`agy`) or Claude Code Pro (`claude`) is ON: delegates directly to the
+      native production agent CLI in read-only `plan` mode so it uses all native tools, MCPs,
+      and subagents with live WebSocket streaming!
+    - When both Pro toggles are OFF: runs CRaSS's Free API tool-use loop.
     """
+    pro_engine = select_active_pro_engine(router)
+    if pro_engine in ("agy", "claude"):
+        proj_skills = load_project_skills_context(cfg, project)
+        shared_skills = load_context_skills(cfg.resolved_skills_dir(), project["primary_stack"])
+        all_projects_summary = db.get_all_projects_context_summary() if project.get("is_default") else ""
+        history = db.list_chat_messages(project_id=project["id"], limit=8)
+        history_txt = "\n".join(f"{m['sender']}: {m['content'][:400]}" for m in history[:-1])
+        native_prompt = (
+            f"You are assisting on project '{project['name']}' (root: {workspace_root}).\n"
+            f"Role focus: {role.value}. Stay strictly read-only (do NOT modify or edit files unless asked).\n"
+            "Never use the em-dash character anywhere; use regular hyphens (-).\n"
+            "Inspect real files, logs, git status, or run read-only checks directly before answering.\n"
+            + (f"\nProject Scope: {project.get('description')}\n" if project.get("description") else "")
+            + (f"\nSaved Context Notes:\n{project.get('context_notes')}\n" if project.get("context_notes") else "")
+            + (f"\nAll Projects Summary:\n{all_projects_summary}\n" if all_projects_summary else "")
+            + (f"\nProject Skills:\n{proj_skills[:1800]}\n" if proj_skills else "")
+            + (f"\nShared Rules:\n{shared_skills[:1000]}\n" if shared_skills else "")
+            + (f"\nAdditional Evidence:\n{extra_context}\n" if extra_context else "")
+            + (f"\nRecent Chat:\n{history_txt}\n" if history_txt else "")
+            + f"\nUser Question:\n{user_message}"
+        )
+        try:
+            pro_res = await run_native_pro_agent(
+                db=db,
+                router=router,
+                cfg=cfg,
+                engine=pro_engine,
+                workspace_root=workspace_root,
+                prompt=native_prompt,
+                role_label=role.value,
+                model_tier="high" if role == AgentRole.DEBUGGER else "medium",
+                mode="plan",
+                project_id=project["id"],
+                emit_cb=emit_cb,
+                timeout_sec=240.0,
+            )
+            return {
+                "answer": pro_res["content"],
+                "tool_trace": pro_res["tool_trace"],
+                "llm": {
+                    "provider": pro_res["provider"],
+                    "model": pro_res["model"],
+                    "tier": pro_res["tier"],
+                    "cost_usd": 0.0,
+                    "engine": pro_res["engine"],
+                    "session_id": pro_res.get("session_id"),
+                },
+            }
+        except Exception:
+            # Seamlessly fall back to Free tool loop if Pro CLI fails or quota exhausted
+            pass
+
     detected_db_repos = list(discover_repo_db_urls(workspace_root).keys())
 
     knowledge_txt = load_workspace_knowledge(workspace_root, cfg.resolved_knowledge_dir())
@@ -299,6 +357,48 @@ async def handle_project_chat(
         mode=mode,
         content=message,
     )
+
+    if mode == "plan_workflow":
+        wf = await plan_dynamic_workflow(
+            db=db,
+            router=router,
+            cfg=cfg,
+            project_id=project_id,
+            goal=message,
+            require_private=require_private,
+            chat_message_id=user_msg["id"],
+            emit_cb=emit_cb,
+        )
+        stage_lines = "\n".join(
+            f"{i}. [{s['model_tier'].upper()}] {s['name']} ({s['role_title']}) - {s['description'][:120]}"
+            for i, s in enumerate(wf["stages"], start=1)
+        )
+        git_p = wf.get("git_plan") or {}
+        reply_text = (
+            f"Dynamic Workflow Plan #{wf['id']} Ready (Domain: {wf['domain']} | Engine: {wf['engine']})\n"
+            f"{wf['summary']}\n\n"
+            f"Planned Stages:\n{stage_lines}\n\n"
+            + (
+                f"Git Branch Plan: {git_p.get('feature_branch')} (repo: {git_p.get('target_repo') or '.'}, test: {git_p.get('test_branch')}, prod: {git_p.get('prod_branch')})\n"
+                if git_p.get("enabled")
+                else "Git Branch Plan: Non-git / workspace task\n"
+            )
+            + "Review the stages & options below, then click Confirm & Execute Workflow."
+        ).replace("\u2014", "-")
+        bot_msg = db.add_chat_message(
+            project_id=project_id,
+            sender="assistant",
+            role="orchestrator",
+            mode="plan_workflow",
+            content=reply_text,
+            metadata={
+                "workflow_id": wf["id"],
+                "workflow": wf,
+                "awaiting_confirmation": True,
+                "provider": (wf.get("options") or {}).get("plan_provider") or wf["engine"],
+            },
+        )
+        return {"user_message": user_msg, "assistant_message": bot_msg, "workflow": wf}
 
     if mode == "assign_task":
         created = db.create_task(

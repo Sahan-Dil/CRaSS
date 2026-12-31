@@ -3,51 +3,73 @@ import {
   Bot,
   Bug,
   Code2,
+  GitBranch,
   Lock,
   MessageSquare,
   PanelRight,
+  Play,
   Rocket,
   RotateCcw,
   Send,
+  Sparkles,
   User,
 } from "lucide-react";
-import type { ChatMessage, Project } from "../types";
+import type { ChatMessage, Project, RewindResult, WorkflowItem } from "../types";
 
 interface ChatPanelProps {
   project: Project | null;
   messages: ChatMessage[];
+  workflows: WorkflowItem[];
   sending: boolean;
+  executingWorkflowId: number | null;
   showRightPanel: boolean;
   onToggleRightPanel: () => void;
   onSend: (
     message: string,
-    mode: "chat" | "debug" | "assign_task",
+    mode: "chat" | "debug" | "assign_task" | "plan_workflow",
     rawLogs: string,
     requirePrivate: boolean
   ) => Promise<void>;
-  onRollbackTask: (taskId: number) => Promise<void>;
+  onRewindChat: (messageId: number) => Promise<RewindResult | null>;
+  onExecuteWorkflow: (
+    workflowId: number,
+    options: {
+      create_branch: boolean;
+      feature_branch: string;
+      create_github_card: boolean;
+      track_time: boolean;
+      auto_update_skills: boolean;
+      preferred_engine: "auto" | "agy" | "claude" | "free";
+      require_private: boolean;
+    }
+  ) => Promise<void>;
 }
 
 export function ChatPanel({
   project,
   messages,
+  workflows,
   sending,
+  executingWorkflowId,
   showRightPanel,
   onToggleRightPanel,
   onSend,
-  onRollbackTask,
+  onRewindChat,
+  onExecuteWorkflow,
 }: ChatPanelProps) {
   const [input, setInput] = useState("");
   const [rawLogs, setRawLogs] = useState("");
-  const [mode, setMode] = useState<"chat" | "debug" | "assign_task">("chat");
+  const [mode, setMode] = useState<"chat" | "debug" | "assign_task" | "plan_workflow">(
+    "plan_workflow"
+  );
   const [requirePrivate, setRequirePrivate] = useState(false);
-  const [rollingBackId, setRollingBackId] = useState<number | null>(null);
-  const [rolledBackIds, setRolledBackIds] = useState<Record<number, boolean>>({});
+  const [rewindingMsgId, setRewindingMsgId] = useState<number | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages.length, sending]);
+  }, [messages.length, sending, executingWorkflowId]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -59,18 +81,46 @@ export function ChatPanel({
     await onSend(text, mode, logs, requirePrivate);
   };
 
+  const handleRewind = async (msg: ChatMessage) => {
+    if (
+      !window.confirm(
+        "Undo & Rewind to this message?\n\n" +
+          "- All file edits made from this message onward across all repos will be surgically reverted (your other uncommitted work is untouched).\n" +
+          "- Messages from this point onward will be cleared.\n" +
+          "- Your previous typed message will be restored right into the input box to edit."
+      )
+    ) {
+      return;
+    }
+    setRewindingMsgId(msg.id);
+    try {
+      const res = await onRewindChat(msg.id);
+      if (res) {
+        if (res.restored_message) {
+          setInput(res.restored_message);
+        }
+        if (res.restored_mode) {
+          setMode(res.restored_mode);
+        }
+        window.setTimeout(() => inputRef.current?.focus(), 60);
+      }
+    } finally {
+      setRewindingMsgId(null);
+    }
+  };
+
   if (!project) {
     return (
       <main className="flex flex-1 flex-col items-center justify-center bg-slate-950 p-8 text-center">
         <div className="max-w-md rounded-2xl border border-slate-800 bg-slate-900/60 p-6">
           <Bot className="mx-auto mb-3 h-10 w-10 text-indigo-400" />
           <h2 className="text-lg font-semibold text-white">
-            Welcome to CRaSS Virtual Office
+            Welcome to CRaSS AI Orchestrator
           </h2>
           <p className="mt-2 text-sm text-slate-400">
-            Select your Workspace Root on the left, then create a new project or
-            attach an existing repo to start chatting, debugging live/DB issues,
-            or assigning automated engineering tasks.
+            Select or create a project on the left. CRaSS routes real work directly
+            through Antigravity (Google One Pro) or Claude Code Pro with dynamic
+            AI-defined workflows, Git/PR lifecycle, and instant Time-Travel Undo.
           </p>
         </div>
       </main>
@@ -109,7 +159,7 @@ export function ChatPanel({
                 : "border-slate-700 bg-slate-800 text-slate-300 hover:text-white"
             }`}
           >
-            <PanelRight className="h-3.5 w-3.5" /> Office UI
+            <PanelRight className="h-3.5 w-3.5" /> Control Plane
           </button>
         </div>
       </header>
@@ -117,19 +167,34 @@ export function ChatPanel({
       {/* Chat Stream */}
       <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
         {messages.length === 0 && (
-          <div className="mx-auto mt-10 max-w-lg rounded-xl border border-slate-800 bg-slate-900/40 p-5 text-center">
+          <div className="mx-auto mt-10 max-w-xl rounded-xl border border-slate-800 bg-slate-900/40 p-5 text-center">
+            <Sparkles className="mx-auto mb-2 h-6 w-6 text-indigo-400" />
             <p className="text-sm font-medium text-slate-200">
-              Context loaded for {project.name}
+              Ready to orchestrate {project.name}
             </p>
             <p className="mt-1 text-xs text-slate-400">
-              Includes AGENTS.md, PROJECT_HANDBOOK.md, Git status, and shared
-              CRaSS skills. Choose Chat, Debug Live/DB, or Assign Task below.
+              Use <b>Plan & Orchestrate</b> for ANY project (feature build, live
+              bugfix, video/photo/audio editing, game dev, AI bot, research).
+              AI designs the custom workflow, asks you to confirm, then executes
+              natively through Antigravity or Claude Code.
             </p>
           </div>
         )}
 
         {messages.map((m) => {
           const isUser = m.sender === "user";
+          const wfId =
+            typeof m.metadata?.workflow_id === "number"
+              ? Number(m.metadata.workflow_id)
+              : null;
+          const liveWf = wfId ? workflows.find((w) => w.id === wfId) : null;
+          const embeddedWf =
+            (m.metadata?.workflow as WorkflowItem | undefined) || liveWf || null;
+          const isPlanCard =
+            !isUser &&
+            Boolean(m.metadata?.awaiting_confirmation) &&
+            embeddedWf !== null;
+
           return (
             <div
               key={m.id}
@@ -140,6 +205,7 @@ export function ChatPanel({
                   <Bot className="h-4 w-4" />
                 </div>
               )}
+
               <div
                 className={`max-w-2xl rounded-2xl px-4 py-3 text-sm leading-relaxed ${
                   isUser
@@ -147,69 +213,94 @@ export function ChatPanel({
                     : "border border-slate-800 bg-slate-900 text-slate-100"
                 }`}
               >
-                <div className="mb-1 flex items-center gap-2 text-[10px] uppercase tracking-wider opacity-75">
-                  <span>{isUser ? "You" : m.role.replace("_", " ")}</span>
-                  <span>·</span>
-                  <span>{m.mode.replace("_", " ")}</span>
-                  {typeof m.metadata?.provider === "string" && (
-                    <>
-                      <span>·</span>
-                      <span className="text-emerald-300">
-                        {String(m.metadata.provider)}
-                      </span>
-                    </>
+                <div className="mb-1 flex items-center justify-between gap-3 text-[10px] uppercase tracking-wider opacity-80">
+                  <div className="flex items-center gap-2">
+                    <span>{isUser ? "You" : m.role.replace("_", " ")}</span>
+                    <span>·</span>
+                    <span>{m.mode.replace("_", " ")}</span>
+                    {typeof m.metadata?.provider === "string" && (
+                      <>
+                        <span>·</span>
+                        <span className="text-emerald-300">
+                          {String(m.metadata.provider)}
+                        </span>
+                      </>
+                    )}
+                  </div>
+
+                  {/* Time-Travel Undo & Edit on EVERY user message */}
+                  {isUser && (
+                    <button
+                      type="button"
+                      disabled={rewindingMsgId === m.id}
+                      onClick={() => void handleRewind(m)}
+                      className="flex items-center gap-1 rounded bg-white/15 px-1.5 py-0.5 text-[9.5px] font-medium normal-case text-white hover:bg-white/25 disabled:opacity-40"
+                      title="Undo all changes from this message onward & restore into input box"
+                    >
+                      <RotateCcw className="h-2.5 w-2.5" />
+                      {rewindingMsgId === m.id ? "Rewinding..." : "Undo & Edit"}
+                    </button>
                   )}
                 </div>
+
                 <pre className="whitespace-pre-wrap font-sans text-[13px]">
                   {m.content}
                 </pre>
-                {!isUser && typeof m.metadata?.task_id === "number" && (
-                  <div className="mt-2 flex items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={
-                        rollingBackId === Number(m.metadata.task_id) ||
-                        Boolean(rolledBackIds[Number(m.metadata.task_id)])
-                      }
-                      onClick={async () => {
-                        const tid = Number(m.metadata.task_id);
-                        const files = Array.isArray(m.metadata?.written_files)
-                          ? (m.metadata.written_files as string[]).join("\n- ")
-                          : "files modified by this task";
-                        if (
-                          !window.confirm(
-                            `Undo / Rollback ONLY Task #${tid} changes?\n\nFiles to revert/remove:\n- ${files}\n\nYour other uncommitted files across all repos will NOT be touched.`
-                          )
-                        ) {
-                          return;
-                        }
-                        setRollingBackId(tid);
-                        try {
-                          await onRollbackTask(tid);
-                          setRolledBackIds((prev) => ({ ...prev, [tid]: true }));
-                        } finally {
-                          setRollingBackId(null);
-                        }
-                      }}
-                      className="flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-500/25 disabled:opacity-50"
-                    >
-                      <RotateCcw className="h-3 w-3" />
-                      {rolledBackIds[Number(m.metadata.task_id)]
-                        ? `Task #${m.metadata.task_id} Rolled Back`
-                        : rollingBackId === Number(m.metadata.task_id)
-                          ? "Rolling back..."
-                          : `Undo / Rollback Task #${m.metadata.task_id}`}
-                    </button>
-                  </div>
+
+                {/* Interactive Workflow Plan Approval Card */}
+                {isPlanCard && embeddedWf && (
+                  <WorkflowPlanCard
+                    workflow={liveWf || embeddedWf}
+                    executing={executingWorkflowId === embeddedWf.id}
+                    requirePrivate={requirePrivate}
+                    onConfirm={(opts) =>
+                      onExecuteWorkflow(embeddedWf.id, {
+                        ...opts,
+                        require_private: requirePrivate,
+                      })
+                    }
+                  />
                 )}
+
+                {/* Undo & Rewind shortcut on task / workflow completion bubbles */}
+                {!isUser &&
+                  (typeof m.metadata?.task_id === "number" ||
+                    Boolean(m.metadata?.rollback_available)) && (
+                    <div className="mt-2.5 flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={rewindingMsgId === m.id}
+                        onClick={() => void handleRewind(m)}
+                        className="flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-500/25 disabled:opacity-50"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        {rewindingMsgId === m.id
+                          ? "Rewinding state..."
+                          : "Undo & Restore Previous Message"}
+                      </button>
+                    </div>
+                  )}
+
                 {Array.isArray(m.metadata?.tool_trace) &&
-                  (m.metadata.tool_trace as Array<{ step: number; tool: string; args: Record<string, unknown> }>).length > 0 && (
+                  (
+                    m.metadata.tool_trace as Array<{
+                      step: number;
+                      tool: string;
+                      args: Record<string, unknown>;
+                    }>
+                  ).length > 0 && (
                     <details className="mt-2 rounded-lg border border-slate-800 bg-slate-950/70 px-2.5 py-1.5 text-[11px] text-slate-400">
                       <summary className="cursor-pointer font-medium text-emerald-300">
                         Verified with {(m.metadata.tool_trace as unknown[]).length} live tool call(s)
                       </summary>
                       <ul className="mt-1.5 space-y-1 font-mono text-[10px]">
-                        {(m.metadata.tool_trace as Array<{ step: number; tool: string; args: Record<string, unknown> }>).map((t) => (
+                        {(
+                          m.metadata.tool_trace as Array<{
+                            step: number;
+                            tool: string;
+                            args: Record<string, unknown>;
+                          }>
+                        ).map((t) => (
                           <li key={t.step} className="truncate text-slate-300">
                             {t.step}. {t.tool}({JSON.stringify(t.args)})
                           </li>
@@ -218,6 +309,7 @@ export function ChatPanel({
                     </details>
                   )}
               </div>
+
               {isUser && (
                 <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-slate-800 text-slate-300">
                   <User className="h-4 w-4" />
@@ -227,14 +319,18 @@ export function ChatPanel({
           );
         })}
 
-        {sending && (
+        {(sending || executingWorkflowId !== null) && (
           <div className="flex items-center gap-2 text-xs text-indigo-300">
             <span className="h-2 w-2 animate-ping rounded-full bg-indigo-400" />
-            {mode === "assign_task"
-              ? "Office team running pipeline (SSE -> SE -> Gates -> QA -> Tech Lead)..."
-              : mode === "debug"
-                ? "Debugger compressing logs and checking DB/env drift..."
-                : "Thinking with full project context..."}
+            {executingWorkflowId !== null
+              ? `Executing Workflow #${executingWorkflowId} via Pro Orchestrator (watch live stream on the right)...`
+              : mode === "plan_workflow"
+                ? "AI Orchestrator designing your custom dynamic workflow..."
+                : mode === "assign_task"
+                  ? "Running task pipeline..."
+                  : mode === "debug"
+                    ? "Investigating live/DB issue..."
+                    : "Inspecting project context..."}
           </div>
         )}
         <div ref={bottomRef} />
@@ -246,7 +342,13 @@ export function ChatPanel({
         className="border-t border-slate-800 bg-slate-900/60 p-4"
       >
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <ModePill
+              active={mode === "plan_workflow"}
+              onClick={() => setMode("plan_workflow")}
+              icon={<Sparkles className="h-3.5 w-3.5" />}
+              label="Plan & Orchestrate"
+            />
             <ModePill
               active={mode === "chat"}
               onClick={() => setMode("chat")}
@@ -263,7 +365,7 @@ export function ChatPanel({
               active={mode === "assign_task"}
               onClick={() => setMode("assign_task")}
               icon={<Rocket className="h-3.5 w-3.5" />}
-              label="Assign Task (No Commit)"
+              label="Quick Run"
             />
           </div>
 
@@ -274,7 +376,7 @@ export function ChatPanel({
               onChange={(e) => setRequirePrivate(e.target.checked)}
               className="rounded border-slate-700 bg-slate-950"
             />
-            <Lock className="h-3 w-3" /> Private Providers Only
+            <Lock className="h-3 w-3" /> Private Only
           </label>
         </div>
 
@@ -283,13 +385,14 @@ export function ChatPanel({
             value={rawLogs}
             onChange={(e) => setRawLogs(e.target.value)}
             rows={3}
-            placeholder="Optional: Paste raw error logs / stack trace / Prisma or DB migration error here (auto-compressed for 0 tokens first)..."
+            placeholder="Optional: Paste raw error logs / stack trace / DB sync error here (compressed for 0 tokens first)..."
             className="mb-2 w-full rounded-lg border border-amber-500/30 bg-slate-950 px-3 py-2 font-mono text-xs text-amber-100 placeholder-slate-500 focus:border-amber-400 focus:outline-none"
           />
         )}
 
         <div className="flex items-end gap-2">
           <textarea
+            ref={inputRef}
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
@@ -300,17 +403,19 @@ export function ChatPanel({
             }}
             rows={2}
             placeholder={
-              mode === "chat"
-                ? `Ask anything about ${project.name}, plan features, or discuss code...`
-                : mode === "debug"
-                  ? "Describe the live bug or DB sync issue..."
-                  : "Describe the task or feature to build on an uncommitted branch..."
+              mode === "plan_workflow"
+                ? "Describe ANY goal (feature build, live hotfix, video/audio edit, game dev, AI bot, research)... AI plans first & asks you to confirm!"
+                : mode === "chat"
+                  ? `Ask anything about ${project.name} (routes to native Pro CLI when enabled)...`
+                  : mode === "debug"
+                    ? "Describe the live bug or DB sync issue..."
+                    : "Quick direct task run on uncommitted workspace..."
             }
             className="flex-1 resize-none rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
           />
           <button
             type="submit"
-            disabled={sending || !input.trim()}
+            disabled={sending || executingWorkflowId !== null || !input.trim()}
             className="flex h-11 items-center gap-1.5 rounded-xl bg-indigo-600 px-4 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-40"
           >
             <Send className="h-4 w-4" /> Send
@@ -318,6 +423,142 @@ export function ChatPanel({
         </div>
       </form>
     </main>
+  );
+}
+
+function WorkflowPlanCard({
+  workflow,
+  executing,
+  onConfirm,
+}: {
+  workflow: WorkflowItem;
+  executing: boolean;
+  requirePrivate: boolean;
+  onConfirm: (opts: {
+    create_branch: boolean;
+    feature_branch: string;
+    create_github_card: boolean;
+    track_time: boolean;
+    auto_update_skills: boolean;
+    preferred_engine: "auto" | "agy" | "claude" | "free";
+  }) => Promise<void>;
+}) {
+  const [createBranch, setCreateBranch] = useState(Boolean(workflow.git_plan?.enabled));
+  const [featureBranch, setFeatureBranch] = useState(
+    workflow.git_plan?.feature_branch || "feat/crass-task"
+  );
+  const [createCard, setCreateCard] = useState(false);
+  const [trackTime, setTrackTime] = useState(true);
+  const [autoSkills, setAutoSkills] = useState(true);
+  const [engine, setEngine] = useState<"auto" | "agy" | "claude" | "free">("auto");
+
+  const alreadyRan = workflow.status !== "planned";
+
+  return (
+    <div className="mt-3 rounded-xl border border-indigo-500/40 bg-slate-950/90 p-3 text-xs">
+      <div className="mb-2 flex items-center justify-between">
+        <span className="font-semibold text-indigo-300">
+          Confirm Workflow #{workflow.id} ({workflow.stages.length} dynamic stages)
+        </span>
+        <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] uppercase text-slate-300">
+          {workflow.status.replace("_", " ")}
+        </span>
+      </div>
+
+      {!alreadyRan && (
+        <div className="space-y-2">
+          <div className="grid grid-cols-2 gap-2">
+            <label className="flex items-center gap-1.5 text-[11px] text-slate-300">
+              <span>Engine:</span>
+              <select
+                value={engine}
+                onChange={(e) =>
+                  setEngine(e.target.value as "auto" | "agy" | "claude" | "free")
+                }
+                className="flex-1 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[11px] text-white"
+              >
+                <option value="auto">Auto (Pro if ON)</option>
+                <option value="agy">Antigravity (agy)</option>
+                <option value="claude">Claude Code</option>
+                <option value="free">Free Pool</option>
+              </select>
+            </label>
+
+            {workflow.git_plan?.enabled && (
+              <label className="flex items-center gap-1 text-[11px] text-amber-200">
+                <GitBranch className="h-3 w-3 shrink-0" />
+                <input
+                  value={featureBranch}
+                  onChange={(e) => setFeatureBranch(e.target.value)}
+                  disabled={!createBranch}
+                  className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-mono text-[10.5px] text-white disabled:opacity-40"
+                />
+              </label>
+            )}
+          </div>
+
+          <div className="flex flex-wrap gap-3 text-[11px] text-slate-300">
+            {workflow.git_plan?.enabled && (
+              <label className="flex cursor-pointer items-center gap-1">
+                <input
+                  type="checkbox"
+                  checked={createBranch}
+                  onChange={(e) => setCreateBranch(e.target.checked)}
+                />
+                Create Branch
+              </label>
+            )}
+            {workflow.git_plan?.enabled && (
+              <label className="flex cursor-pointer items-center gap-1">
+                <input
+                  type="checkbox"
+                  checked={createCard}
+                  onChange={(e) => setCreateCard(e.target.checked)}
+                />
+                Create & Update GitHub Card
+              </label>
+            )}
+            <label className="flex cursor-pointer items-center gap-1">
+              <input
+                type="checkbox"
+                checked={trackTime}
+                onChange={(e) => setTrackTime(e.target.checked)}
+              />
+              Track Time
+            </label>
+            <label className="flex cursor-pointer items-center gap-1">
+              <input
+                type="checkbox"
+                checked={autoSkills}
+                onChange={(e) => setAutoSkills(e.target.checked)}
+              />
+              Auto-Update Skills
+            </label>
+          </div>
+
+          <button
+            type="button"
+            disabled={executing}
+            onClick={() =>
+              void onConfirm({
+                create_branch: createBranch,
+                feature_branch: featureBranch,
+                create_github_card: createCard,
+                track_time: trackTime,
+                auto_update_skills: autoSkills,
+                preferred_engine: engine,
+              })
+            }
+            className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-emerald-600 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+          >
+            <Play className="h-3.5 w-3.5" />
+            {executing
+              ? "Orchestrating Native Agents..."
+              : "Confirm & Execute Workflow"}
+          </button>
+        </div>
+      )}
+    </div>
   );
 }
 

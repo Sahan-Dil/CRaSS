@@ -20,9 +20,11 @@ from app.db.schemas import (
     GitHubPRReviewRequest,
     LeadFeedbackCreate,
     LogCompressRequest,
+    MCPServerAddRequest,
     ProjectChatRequest,
     ProjectCreate,
     ProjectOut,
+    ProjectSkillGenerateRequest,
     RouterCompleteRequest,
     RouterSettingsUpdate,
     SkillAppendRequest,
@@ -33,10 +35,21 @@ from app.db.schemas import (
     TaskRunRequest,
     TaskStatus,
     TaskUpdate,
+    WorkflowDeployTestRequest,
+    WorkflowExecuteRequest,
+    WorkflowOpenPRRequest,
+    WorkflowPlanRequest,
     WorkspaceProjectCreateRequest,
     WorkspaceSelectRequest,
 )
 from app.engine.chatbot import handle_project_chat
+from app.engine.extensions import (
+    add_cli_mcp_server,
+    generate_project_skills_with_ai,
+    get_extensions_overview,
+    list_project_skills,
+    remove_cli_mcp_server,
+)
 from app.engine.gates import run_quality_gates
 from app.engine.github_ops import (
     GitHubOpsError,
@@ -51,9 +64,15 @@ from app.engine.github_ops import (
 )
 from app.engine.indexer import index_workspace_codebase
 from app.engine.pipeline import approve_task_and_update_handbook, run_task_pipeline
-from app.engine.rollback import rollback_task_changes
+from app.engine.rollback import rewind_chat_to_message, rollback_task_changes
 from app.engine.scanner import scaffold_project_docs, scan_project
 from app.engine.skills import append_learned_skill, list_skills, read_skill
+from app.engine.workflow_engine import (
+    deploy_workflow_to_test,
+    execute_dynamic_workflow,
+    open_workflow_pr_to_prod,
+    plan_dynamic_workflow,
+)
 from app.engine.workspace import (
     create_project_in_workspace,
     discover_workspace_directories,
@@ -1034,6 +1053,220 @@ async def api_git_merge_pr(
     )
     await hub.broadcast({"type": "agent_event", "event": event})
     return merged
+
+
+# ------------------------------------------------------------------------------
+# Phase 9: Time-Travel Chat Rewind, Dynamic AI Workflows, Pro Orchestrator & Extensions
+# ------------------------------------------------------------------------------
+
+
+@app.post("/api/projects/{project_id}/chat/{message_id}/rewind")
+async def api_rewind_chat(project_id: int, message_id: int) -> dict[str, Any]:
+    """
+    Time-Travel Undo / Rollback:
+    Rolls back all multi-repo file edits from this turn onward, clears subsequent chat messages,
+    and returns the user's exact previous typed message so the UI restores it into the composer.
+    """
+    if not get_db().get_project(project_id):
+        raise HTTPException(status_code=404, detail="Project not found")
+    try:
+        res = rewind_chat_to_message(get_db(), project_id=project_id, message_id=message_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if res.get("event"):
+        await hub.broadcast({"type": "agent_event", "event": res["event"]})
+    return res
+
+
+@app.get("/api/projects/{project_id}/workflows")
+async def api_list_workflows(project_id: int) -> list[dict[str, Any]]:
+    if not get_db().get_project(project_id):
+        raise HTTPException(status_code=404, detail="Project not found")
+    return get_db().list_workflows(project_id)
+
+
+@app.get("/api/workflows/{workflow_id}")
+async def api_get_workflow(workflow_id: int) -> dict[str, Any]:
+    wf = get_db().get_workflow(workflow_id)
+    if not wf:
+        raise HTTPException(status_code=404, detail="Workflow not found")
+    return wf
+
+
+@app.post("/api/projects/{project_id}/workflows/plan")
+async def api_plan_workflow(
+    project_id: int, payload: WorkflowPlanRequest
+) -> dict[str, Any]:
+    if not get_db().get_project(project_id):
+        raise HTTPException(status_code=404, detail="Project not found")
+    try:
+        return await plan_dynamic_workflow(
+            db=get_db(),
+            router=get_router(),
+            cfg=settings,
+            project_id=project_id,
+            goal=payload.goal,
+            preferred_engine=payload.preferred_engine,
+            require_private=payload.require_private,
+            emit_cb=hub.broadcast,
+        )
+    except BudgetExceededError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except NoAvailableProviderError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.post("/api/workflows/{workflow_id}/execute")
+async def api_execute_workflow(
+    workflow_id: int, payload: WorkflowExecuteRequest = WorkflowExecuteRequest()
+) -> dict[str, Any]:
+    try:
+        return await execute_dynamic_workflow(
+            db=get_db(),
+            router=get_router(),
+            cfg=settings,
+            workflow_id=workflow_id,
+            options=payload.model_dump(),
+            emit_cb=hub.broadcast,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except BudgetExceededError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except NoAvailableProviderError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.post("/api/workflows/{workflow_id}/deploy-test")
+async def api_deploy_workflow_test(
+    workflow_id: int, payload: WorkflowDeployTestRequest = WorkflowDeployTestRequest()
+) -> dict[str, Any]:
+    try:
+        res = deploy_workflow_to_test(
+            db=get_db(),
+            workflow_id=workflow_id,
+            test_branch=payload.test_branch,
+            push=payload.push,
+        )
+    except (ValueError, GitHubOpsError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    wf = get_db().get_workflow(workflow_id)
+    event = get_db().record_event(
+        role="human",
+        status="deployed_to_test",
+        message=f"Deployed workflow #{workflow_id} ({res['source_branch']}) -> {res['test_branch']}",
+        project_id=wf["project_id"] if wf else None,
+        model_tier="git",
+    )
+    await hub.broadcast({"type": "agent_event", "event": event})
+    if wf:
+        await hub.broadcast({"type": "workflow_update", "workflow": wf})
+    return res
+
+
+@app.post("/api/workflows/{workflow_id}/open-pr")
+async def api_open_workflow_pr(
+    workflow_id: int, payload: WorkflowOpenPRRequest = WorkflowOpenPRRequest()
+) -> dict[str, Any]:
+    try:
+        pr = open_workflow_pr_to_prod(
+            db=get_db(),
+            workflow_id=workflow_id,
+            base_branch=payload.base_branch,
+            title=payload.title,
+            body=payload.body,
+            draft=payload.draft,
+            push_branch_first=payload.push_branch_first,
+        )
+    except (ValueError, GitHubOpsError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    wf = get_db().get_workflow(workflow_id)
+    event = get_db().record_event(
+        role="human",
+        status="pr_created",
+        message=f"Opened PR #{pr.get('number') or ''} for workflow #{workflow_id} -> {payload.base_branch}",
+        project_id=wf["project_id"] if wf else None,
+        model_tier="git",
+    )
+    await hub.broadcast({"type": "agent_event", "event": event})
+    if wf:
+        await hub.broadcast({"type": "workflow_update", "workflow": wf})
+    return pr
+
+
+@app.get("/api/extensions")
+async def api_extensions_overview() -> dict[str, Any]:
+    return get_extensions_overview(settings)
+
+
+@app.post("/api/extensions/mcp")
+async def api_add_mcp_server(payload: MCPServerAddRequest) -> dict[str, Any]:
+    try:
+        return add_cli_mcp_server(
+            cfg=settings,
+            target_cli=payload.target_cli,
+            name=payload.name,
+            command_or_url=payload.command_or_url,
+            args=payload.args,
+            transport=payload.transport,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/extensions/mcp/{target_cli}/{name}")
+async def api_remove_mcp_server(target_cli: str, name: str) -> dict[str, Any]:
+    if target_cli not in ("agy", "claude"):
+        raise HTTPException(status_code=400, detail="target_cli must be 'agy' or 'claude'")
+    try:
+        return remove_cli_mcp_server(cfg=settings, target_cli=target_cli, name=name)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/projects/{project_id}/skills")
+async def api_list_project_skills(project_id: int) -> dict[str, Any]:
+    project = get_db().get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return {
+        "project_skills": list_project_skills(settings, project),
+        "shared_skills": list_skills(settings.resolved_skills_dir()),
+    }
+
+
+@app.post("/api/projects/{project_id}/skills/generate")
+async def api_generate_project_skill(
+    project_id: int, payload: ProjectSkillGenerateRequest = ProjectSkillGenerateRequest()
+) -> dict[str, Any]:
+    project = get_db().get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    try:
+        res = await generate_project_skills_with_ai(
+            db=get_db(),
+            router=get_router(),
+            cfg=settings,
+            project=project,
+            topic=payload.topic,
+            require_private=payload.require_private,
+        )
+    except BudgetExceededError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except NoAvailableProviderError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    event = get_db().record_event(
+        role="tech_lead",
+        status="skill_generated",
+        message=f"AI generated project skill '{res['skill']['filename']}' for {project['name']}",
+        project_id=project_id,
+        model_tier=res["provider"],
+    )
+    await hub.broadcast({"type": "agent_event", "event": event})
+    return res
 
 
 @app.get("/api/events", response_model=list[AgentEventOut])

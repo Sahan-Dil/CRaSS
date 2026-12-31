@@ -74,10 +74,98 @@ export interface ChatMessage {
   project_id: number;
   sender: "user" | "assistant";
   role: string;
-  mode: "chat" | "debug" | "assign_task";
+  mode: "chat" | "debug" | "assign_task" | "plan_workflow";
   content: string;
   metadata: Record<string, unknown>;
   created_at: string;
+}
+
+export interface WorkflowStage {
+  id: string;
+  name: string;
+  role_title: string;
+  description: string;
+  depends_on: string[];
+  model_tier: "orchestrator" | "high" | "medium" | "fast";
+  tools_needed: string[];
+  estimated_minutes: number;
+  status: "pending" | "running" | "done" | "failed";
+  duration_sec: number;
+  model_used: string;
+  engine_used: string;
+  tokens_used: number;
+  output_preview: string;
+}
+
+export interface WorkflowItem {
+  id: number;
+  project_id: number;
+  task_id: number | null;
+  chat_message_id: number | null;
+  title: string;
+  goal: string;
+  domain: string;
+  engine: string;
+  status: string;
+  stages: WorkflowStage[];
+  git_plan: {
+    enabled?: boolean;
+    target_repo?: string;
+    base_branch?: string;
+    feature_branch?: string;
+    test_branch?: string;
+    prod_branch?: string;
+    branch_warning?: string;
+    deployed_to_test?: { test_branch: string; source_branch: string; pushed: boolean };
+    pr?: { number?: number; url?: string; title?: string };
+  };
+  github_card: {
+    recommended?: boolean;
+    issue_title?: string;
+    labels?: string[];
+    checklist?: string[];
+    issue_number?: number | null;
+    issue_url?: string | null;
+    time_logged_sec?: number;
+  };
+  skills_plan: string[];
+  options: Record<string, unknown>;
+  session_id: string | null;
+  total_duration_sec: number;
+  total_tokens: number;
+  summary: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RewindResult {
+  project_id: number;
+  anchor_message_id: number;
+  restored_message: string;
+  restored_mode: "chat" | "debug" | "assign_task" | "plan_workflow";
+  deleted_messages: number;
+  rolled_back_tasks: number[];
+  rolled_back_workflows: number[];
+  restored_files: string[];
+  deleted_files: string[];
+  repos_affected: string[];
+  message: string;
+}
+
+export interface LocalToolInfo {
+  name: string;
+  category: string;
+  description: string;
+  installed: boolean;
+  path: string | null;
+}
+
+export interface ExtensionsOverview {
+  local_tools: LocalToolInfo[];
+  cli_extensions: {
+    agy: { installed: boolean; path: string | null; mcp_raw: string; plugins_raw: string };
+    claude: { installed: boolean; path: string | null; mcp_raw: string; plugins_raw: string };
+  };
 }
 
 export interface RouterSettings {
