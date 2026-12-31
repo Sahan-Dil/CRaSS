@@ -7,6 +7,7 @@ import {
   GitBranch,
   GitPullRequest,
   Loader2,
+  Play,
   Rocket,
   Sparkles,
   Workflow,
@@ -194,7 +195,7 @@ export function WorkflowCanvas({
                   {activeWorkflow.total_tokens > 0 && (
                     <span>{activeWorkflow.total_tokens.toLocaleString()} tok</span>
                   )}
-                  {activeWorkflow.git_plan?.feature_branch && (
+                  {activeWorkflow.git_plan?.enabled && activeWorkflow.git_plan?.feature_branch && (
                     <span className="flex items-center gap-1 text-amber-300">
                       <GitBranch className="h-3 w-3" />
                       {activeWorkflow.git_plan.feature_branch}
@@ -223,6 +224,40 @@ export function WorkflowCanvas({
                     </a>
                   )}
                 </div>
+
+                {/* Resume Failed Workflow Button (skips already-completed stages!) */}
+                {activeWorkflow.status === "failed" && (
+                  <div className="mt-2.5 border-t border-slate-800/80 pt-2">
+                    <button
+                      type="button"
+                      disabled={busyAction !== null}
+                      onClick={async () => {
+                        setBusyAction(`resume-${activeWorkflow.id}`);
+                        try {
+                          const res = await api.executeWorkflow(activeWorkflow.id, {
+                            resume_failed: true,
+                            create_branch: Boolean(activeWorkflow.git_plan?.enabled),
+                            auto_update_skills: true,
+                          });
+                          await onRefresh();
+                          onNotify(
+                            `Resumed Workflow #${activeWorkflow.id} -> ${res.workflow.status}`
+                          );
+                        } catch (err) {
+                          onNotify(String(err), true);
+                        } finally {
+                          setBusyAction(null);
+                        }
+                      }}
+                      className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-amber-600 py-1.5 text-[11px] font-semibold text-white hover:bg-amber-500 disabled:opacity-50"
+                    >
+                      <Play className="h-3 w-3" />
+                      {busyAction === `resume-${activeWorkflow.id}`
+                        ? "Resuming failed stage..."
+                        : "Resume from Failed Stage (Keep Done Work)"}
+                    </button>
+                  </div>
+                )}
 
                 {/* Delivery Actions (Deploy to Test / Open PR to Prod) */}
                 {activeWorkflow.git_plan?.enabled &&

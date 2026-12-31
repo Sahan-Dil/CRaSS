@@ -46,6 +46,7 @@ interface ChatPanelProps {
       auto_update_skills: boolean;
       preferred_engine: "auto" | "agy" | "claude" | "free";
       require_private: boolean;
+      resume_failed?: boolean;
     }
   ) => Promise<void>;
 }
@@ -341,11 +342,35 @@ export function ChatPanel({
                   />
                 )}
 
-                {/* Undo & Rewind shortcut on task / workflow completion bubbles */}
+                {/* Resume shortcut on failed workflow bubbles + Undo & Rewind */}
                 {!isUser &&
                   (typeof m.metadata?.task_id === "number" ||
-                    Boolean(m.metadata?.rollback_available)) && (
-                    <div className="mt-2.5 flex items-center gap-2">
+                    Boolean(m.metadata?.rollback_available) ||
+                    Boolean(m.metadata?.can_resume)) && (
+                    <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                      {Boolean(m.metadata?.can_resume) &&
+                        typeof m.metadata?.workflow_id === "number" && (
+                          <button
+                            type="button"
+                            disabled={executingWorkflowId !== null}
+                            onClick={() =>
+                              void onExecuteWorkflow(Number(m.metadata.workflow_id), {
+                                create_branch: false,
+                                feature_branch: "",
+                                create_github_card: false,
+                                track_time: true,
+                                auto_update_skills: true,
+                                preferred_engine: "auto",
+                                require_private: requirePrivate,
+                                resume_failed: true,
+                              })
+                            }
+                            className="flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/20 px-2.5 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-500/30 disabled:opacity-50"
+                          >
+                            <Play className="h-3 w-3" />
+                            Resume Failed Stage
+                          </button>
+                        )}
                       <button
                         type="button"
                         disabled={rewindingMsgId === m.id}

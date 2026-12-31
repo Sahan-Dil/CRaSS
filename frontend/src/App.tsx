@@ -265,6 +265,7 @@ export function App() {
       auto_update_skills: boolean;
       preferred_engine: "auto" | "agy" | "claude" | "free";
       require_private: boolean;
+      resume_failed?: boolean;
     }
   ) => {
     setExecutingWorkflowId(workflowId);

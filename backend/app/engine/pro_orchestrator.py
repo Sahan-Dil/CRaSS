@@ -1,5 +1,7 @@
 import asyncio
 import json
+import re
+import subprocess
 import tempfile
 import time
 from pathlib import Path
@@ -11,20 +13,149 @@ from app.router.providers import MultiProviderRouter, _find_cli_binary
 
 EventEmitter = Callable[[dict[str, Any]], Awaitable[None]]
 
-# Smart token-saving tier mapping for production Pro CLIs
-AGY_TIER_MAP: dict[str, tuple[str, str]] = {
-    "orchestrator": ("gemini-pro-orchestrator-neon", "high"),
-    "high": ("gemini-4-neon-high", "high"),
-    "medium": ("gemini-4-neon-medium", "medium"),
-    "fast": ("gemini-4-hydrogen-medium", "low"),
+EFFORT_SUFFIX_RE = re.compile(r"-(none|low|medium|high|xhigh|max)$", re.IGNORECASE)
+
+# Ordered preference lists per tier; dynamically filtered against live `agy models`
+AGY_TIER_PREFS: dict[str, list[str]] = {
+    "orchestrator": [
+        "gemini-pro-orchestrator-neon",
+        "gemini-4-neon-high",
+        "gemini-4-neon-medium",
+        "gemini-4-carbon-high",
+        "gemini-4-hydrogen-medium",
+    ],
+    "high": [
+        "gemini-4-neon-high",
+        "gemini-4-carbon-high",
+        "gemini-4-neon-medium",
+        "gemini-4-hydrogen-high",
+        "gemini-4-hydrogen-medium",
+    ],
+    "medium": [
+        "gemini-4-neon-medium",
+        "gemini-4-carbon-medium",
+        "gemini-4-hydrogen-medium",
+        "gemini-4-neon-low",
+        "gemini-4-hydrogen-low",
+    ],
+    "fast": [
+        "gemini-4-hydrogen-low",
+        "gemini-4-hydrogen-medium",
+        "gemini-4-neon-low",
+        "gemini-4-carbon-low",
+        "gemini-4-neon-medium",
+    ],
 }
 
-CLAUDE_TIER_MAP: dict[str, tuple[str, str]] = {
-    "orchestrator": ("opus", "high"),
-    "high": ("opus", "high"),
-    "medium": ("sonnet", "medium"),
-    "fast": ("haiku", "low"),
+CLAUDE_TIER_PREFS: dict[str, list[tuple[Optional[str], Optional[str]]]] = {
+    "orchestrator": [("opus", "high"), ("sonnet", "high"), ("sonnet", None), (None, None)],
+    "high": [("opus", "high"), ("sonnet", "high"), ("sonnet", None), (None, None)],
+    "medium": [("sonnet", "medium"), ("sonnet", None), ("haiku", None), (None, None)],
+    "fast": [("haiku", "low"), ("haiku", None), ("sonnet", "low"), (None, None)],
 }
+
+# In-memory cache of live `agy models` output (refreshes every 10 minutes)
+_AGY_MODELS_CACHE: dict[str, Any] = {"ts": 0.0, "models": []}
+
+
+def _model_encodes_effort(model_name: Optional[str]) -> bool:
+    """Returns True if the model slug already includes an effort suffix like -low/-medium/-high."""
+    if not model_name:
+        return False
+    return bool(EFFORT_SUFFIX_RE.search(model_name.strip()))
+
+
+def _default_effort_for_tier(model_tier: str) -> str:
+    return {
+        "orchestrator": "high",
+        "high": "high",
+        "medium": "medium",
+        "fast": "low",
+    }.get(model_tier, "medium")
+
+
+def discover_agy_models(cli_path: str, force_refresh: bool = False) -> list[str]:
+    """
+    Dynamically queries `agy models` so CRaSS always uses real live model slugs
+    even when models are renamed, added, or retired in the future.
+    """
+    now = time.time()
+    if not force_refresh and _AGY_MODELS_CACHE["models"] and (now - _AGY_MODELS_CACHE["ts"]) < 600:
+        return list(_AGY_MODELS_CACHE["models"])
+
+    discovered: list[str] = []
+    try:
+        proc = subprocess.run(
+            [cli_path, "models"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=12,
+        )
+        raw = proc.stdout or ""
+        for line in raw.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.lower().startswith("fetching"):
+                continue
+            token = stripped.split()[0].strip()
+            if token and re.match(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{2,}$", token):
+                if token not in discovered:
+                    discovered.append(token)
+    except Exception:
+        pass
+
+    if discovered:
+        _AGY_MODELS_CACHE["models"] = discovered
+        _AGY_MODELS_CACHE["ts"] = now
+    return discovered
+
+
+def resolve_agy_candidate_chain(
+    cli_path: str,
+    model_tier: str,
+    force_refresh: bool = False,
+) -> list[tuple[Optional[str], Optional[str]]]:
+    """
+    Builds a self-healing list of (model_name, effort) candidates for `agy`:
+    - Dynamically intersects preferred tier models with live `agy models`.
+    - Never passes a conflicting `--effort` flag when the model slug already encodes effort.
+    - Always appends `(None, None)` at the end so `agy` can fall back to its own CLI default model!
+    """
+    live = discover_agy_models(cli_path, force_refresh=force_refresh)
+    prefs = AGY_TIER_PREFS.get(model_tier, AGY_TIER_PREFS["medium"])
+    ordered_models: list[str] = []
+
+    if live:
+        live_set = set(live)
+        for m in prefs:
+            if m in live_set and m not in ordered_models:
+                ordered_models.append(m)
+        # If Google renamed all preferred slugs, dynamically pick matching tier keywords from live list
+        tier_keywords = {
+            "fast": ("low", "hydrogen", "flash", "lite", "mini"),
+            "medium": ("medium", "neon", "carbon", "sonnet"),
+            "high": ("high", "neon", "orchestrator", "opus"),
+            "orchestrator": ("orchestrator", "high", "neon"),
+        }.get(model_tier, ("medium",))
+        for m in live:
+            if m not in ordered_models and any(k in m.lower() for k in tier_keywords):
+                ordered_models.append(m)
+        for m in live:
+            if m not in ordered_models:
+                ordered_models.append(m)
+    else:
+        ordered_models = list(prefs)
+
+    chain: list[tuple[Optional[str], Optional[str]]] = []
+    tier_eff = _default_effort_for_tier(model_tier)
+    for m in ordered_models[:5]:
+        # Crucial: omit --effort when model slug already encodes effort (prevents conflict errors!)
+        eff = None if _model_encodes_effort(m) else tier_eff
+        chain.append((m, eff))
+    # Final guaranteed fallback: let `agy` pick its own default model with no --model/--effort flags
+    chain.append((None, None))
+    return chain
 
 
 def select_active_pro_engine(
@@ -50,6 +181,21 @@ def select_active_pro_engine(
     if agy_ready:
         return "agy"
     return None
+
+
+def list_enabled_pro_engines(router: MultiProviderRouter, preferred: str = "auto") -> list[str]:
+    """Returns ordered list of all currently enabled & installed Pro CLI engines for cross-engine failover."""
+    primary = select_active_pro_engine(router, preferred=preferred)
+    if not primary:
+        return []
+    engines = [primary]
+    rt = router.get_runtime_settings()
+    other = "agy" if primary == "claude" else "claude"
+    if other == "agy" and rt.get("enable_google_one_pro") and _find_cli_binary(router.cfg.agy_cli):
+        engines.append("agy")
+    elif other == "claude" and rt.get("enable_claude_code_pro") and _find_cli_binary(router.cfg.claude_code_cli):
+        engines.append("claude")
+    return engines
 
 
 def _collect_child_dirs(workspace_root: Path, limit: int = 8) -> list[str]:
@@ -134,6 +280,20 @@ def _extract_claude_tool_summaries(payload: dict[str, Any]) -> list[tuple[str, s
     return items
 
 
+def _classify_cli_error(error_text: str) -> str:
+    """Classifies CLI runtime errors so CRaSS can dynamically self-heal the exact failure mode."""
+    low = (error_text or "").lower()
+    if any(k in low for k in ("invalid model", "conflicts with", "unknown model", "model not found", "unsupported model", "invalid effort")):
+        return "model_or_flag_conflict"
+    if any(k in low for k in ("conversation", "session", "resume", "not found")) and any(k in low for k in ("id", "resume", "conversation", "session")):
+        return "stale_session"
+    if any(k in low for k in ("quota", "rate limit", "429", "capacity", "overloaded", "resource_exhausted", "limit reached")):
+        return "quota_or_capacity"
+    if any(k in low for k in ("auth", "login", "unauthorized", "401", "sign in", "credential")):
+        return "auth_required"
+    return "runtime_error"
+
+
 async def run_native_pro_agent(
     db: OfficeDB,
     router: MultiProviderRouter,
@@ -153,50 +313,65 @@ async def run_native_pro_agent(
 ) -> dict[str, Any]:
     """
     Delegates real work directly to the native production CLI (`agy` or `claude`)
-    with full native tools, MCP servers, plugins, browser, terminal, and subagents,
-    streaming live progress events to CRaSS UI via WebSocket.
+    with dynamic model discovery, conflict-free flags, and automatic self-healing retries
+    (handling model/effort conflicts, stale sessions, rate-limits, and cross-engine failover).
     """
     root = workspace_root.resolve()
-    t0 = time.perf_counter()
     clean_prompt = prompt.replace("\u2014", "-")
 
-    if engine == "agy":
-        return await _run_agy_stream(
-            db=db,
-            cfg=cfg,
-            workspace_root=root,
-            prompt=clean_prompt,
-            role_label=role_label,
-            model_tier=model_tier,
-            mode=mode,
-            project_id=project_id,
-            task_id=task_id,
-            session_id=session_id,
-            emit_cb=emit_cb,
-            timeout_sec=timeout_sec,
-            t0=t0,
-        )
-    if engine == "claude":
-        return await _run_claude_stream(
-            db=db,
-            cfg=cfg,
-            workspace_root=root,
-            prompt=clean_prompt,
-            role_label=role_label,
-            model_tier=model_tier,
-            mode=mode,
-            project_id=project_id,
-            task_id=task_id,
-            session_id=session_id,
-            dynamic_agents=dynamic_agents,
-            emit_cb=emit_cb,
-            timeout_sec=timeout_sec,
-            t0=t0,
-        )
-    raise RuntimeError(f"Unsupported Pro engine: {engine}")
+    engines_to_try = [engine]
+    for alt in list_enabled_pro_engines(router, preferred=engine):
+        if alt not in engines_to_try:
+            engines_to_try.append(alt)
+
+    errors: list[str] = []
+    for eng in engines_to_try:
+        try:
+            if eng == "agy":
+                return await _run_agy_with_healing(
+                    db=db,
+                    cfg=cfg,
+                    workspace_root=root,
+                    prompt=clean_prompt,
+                    role_label=role_label,
+                    model_tier=model_tier,
+                    mode=mode,
+                    project_id=project_id,
+                    task_id=task_id,
+                    session_id=session_id,
+                    emit_cb=emit_cb,
+                    timeout_sec=timeout_sec,
+                )
+            if eng == "claude":
+                return await _run_claude_with_healing(
+                    db=db,
+                    cfg=cfg,
+                    workspace_root=root,
+                    prompt=clean_prompt,
+                    role_label=role_label,
+                    model_tier=model_tier,
+                    mode=mode,
+                    project_id=project_id,
+                    task_id=task_id,
+                    session_id=session_id,
+                    dynamic_agents=dynamic_agents,
+                    emit_cb=emit_cb,
+                    timeout_sec=timeout_sec,
+                )
+        except Exception as exc:
+            errors.append(f"{eng}: {exc}")
+            if len(engines_to_try) > 1 and eng != engines_to_try[-1]:
+                await _emit(
+                    db, emit_cb, role_label, "auto_healing_failover",
+                    f"Engine '{eng}' failed ({str(exc)[:140]}). Failing over to next enabled Pro CLI...",
+                    project_id=project_id, task_id=task_id, model_tier="auto-heal",
+                )
+            continue
+
+    raise RuntimeError(" | ".join(errors) or f"Unsupported Pro engine: {engine}")
 
 
-async def _run_agy_stream(
+async def _run_agy_with_healing(
     db: OfficeDB,
     cfg: Settings,
     workspace_root: Path,
@@ -209,29 +384,89 @@ async def _run_agy_stream(
     session_id: Optional[str],
     emit_cb: Optional[EventEmitter],
     timeout_sec: float,
-    t0: float,
 ) -> dict[str, Any]:
     cli = _find_cli_binary(cfg.agy_cli)
     if not cli:
         raise RuntimeError("Antigravity CLI ('agy') is not installed.")
 
-    model_name, effort = AGY_TIER_MAP.get(model_tier, AGY_TIER_MAP["medium"])
-    # Keep Windows command line safely under 18KB (agy reads workspace files natively)
-    bounded_prompt = prompt[:16000]
+    candidates = resolve_agy_candidate_chain(cli, model_tier)
+    active_session = session_id
+    last_err: Optional[Exception] = None
 
-    cmd: list[str] = [
-        cli,
-        "--model",
-        model_name,
-        "--effort",
-        effort,
+    for attempt_idx, (model_name, effort) in enumerate(candidates, start=1):
+        try:
+            return await _run_agy_once(
+                db=db,
+                cli=cli,
+                workspace_root=workspace_root,
+                prompt=prompt,
+                role_label=role_label,
+                model_name=model_name,
+                effort=effort,
+                mode=mode,
+                project_id=project_id,
+                task_id=task_id,
+                session_id=active_session,
+                emit_cb=emit_cb,
+                timeout_sec=timeout_sec,
+            )
+        except Exception as exc:
+            last_err = exc
+            err_kind = _classify_cli_error(str(exc))
+            if err_kind == "auth_required":
+                raise
+            # If resuming a conversation failed or model switched, drop stale session and retry!
+            if active_session and err_kind in ("stale_session", "model_or_flag_conflict", "runtime_error"):
+                active_session = None
+            # Refresh live model cache on first model conflict in case models changed
+            if attempt_idx == 1 and err_kind == "model_or_flag_conflict":
+                discover_agy_models(cli, force_refresh=True)
+            if attempt_idx < len(candidates):
+                next_model = candidates[attempt_idx][0] or "CLI default"
+                await _emit(
+                    db, emit_cb, role_label, "auto_healing_retry",
+                    f"Auto-healing agy ({err_kind}): retrying with {next_model} (attempt {attempt_idx + 1}/{len(candidates)})",
+                    project_id=project_id, task_id=task_id, model_tier="auto-heal",
+                )
+                continue
+            break
+
+    raise RuntimeError(str(last_err) if last_err else "Antigravity CLI failed across all fallback models.")
+
+
+async def _run_agy_once(
+    db: OfficeDB,
+    cli: str,
+    workspace_root: Path,
+    prompt: str,
+    role_label: str,
+    model_name: Optional[str],
+    effort: Optional[str],
+    mode: str,
+    project_id: Optional[int],
+    task_id: Optional[int],
+    session_id: Optional[str],
+    emit_cb: Optional[EventEmitter],
+    timeout_sec: float,
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    bounded_prompt = prompt[:16000]
+    display_model = model_name or "agy-default"
+
+    cmd: list[str] = [cli]
+    if model_name:
+        cmd.extend(["--model", model_name])
+    # Never pass --effort if model slug already encodes effort level!
+    if effort and not _model_encodes_effort(model_name):
+        cmd.extend(["--effort", effort])
+    cmd.extend([
         "--output-format",
         "stream-json",
         "--mode",
         "plan" if mode == "plan" else "auto",
         "--print-timeout",
         f"{int(timeout_sec)}s",
-    ]
+    ])
     if mode != "plan":
         cmd.append("--dangerously-skip-permissions")
     if session_id:
@@ -242,8 +477,8 @@ async def _run_agy_stream(
 
     await _emit(
         db, emit_cb, role_label, "pro_agent_started",
-        f"Antigravity ({model_name}, mode={mode}) started in {workspace_root.name}",
-        project_id=project_id, task_id=task_id, model_tier=f"agy:{model_name}",
+        f"Antigravity ({display_model}, mode={mode}) started in {workspace_root.name}",
+        project_id=project_id, task_id=task_id, model_tier=f"agy:{display_model}",
     )
 
     proc = await asyncio.create_subprocess_exec(
@@ -257,6 +492,7 @@ async def _run_agy_stream(
     tool_trace: list[dict[str, Any]] = []
     final_response = ""
     conv_id = session_id
+    actual_model = display_model
     in_tokens = 0
     out_tokens = 0
     stderr_lines: list[str] = []
@@ -292,7 +528,11 @@ async def _run_agy_stream(
             if frame.get("conversation_id"):
                 conv_id = str(frame["conversation_id"])
 
-            if ev_type == "step_update":
+            if ev_type == "init":
+                init_obj = frame.get("init") or {}
+                if init_obj.get("model"):
+                    actual_model = str(init_obj["model"])
+            elif ev_type == "step_update":
                 su = frame.get("step_update") or {}
                 delta = su.get("text_delta")
                 if isinstance(delta, str) and delta:
@@ -304,7 +544,7 @@ async def _run_agy_stream(
                     await _emit(
                         db, emit_cb, role_label, "tool_running",
                         f"[agy] {summary}",
-                        project_id=project_id, task_id=task_id, model_tier=f"agy:{model_name}",
+                        project_id=project_id, task_id=task_id, model_tier=f"agy:{actual_model}",
                     )
             elif ev_type == "result":
                 res = frame.get("result") or {}
@@ -340,7 +580,7 @@ async def _run_agy_stream(
     db.record_usage(
         role=role_label,
         provider="antigravity_pro",
-        model=model_name,
+        model=actual_model,
         tier="flagship",
         prompt_tokens=in_tokens,
         completion_tokens=out_tokens,
@@ -351,14 +591,14 @@ async def _run_agy_stream(
     )
     await _emit(
         db, emit_cb, role_label, "pro_agent_done",
-        f"Antigravity ({model_name}) finished in {duration_sec}s ({len(tool_trace)} native step(s))",
-        project_id=project_id, task_id=task_id, model_tier=f"agy:{model_name}",
+        f"Antigravity ({actual_model}) finished in {duration_sec}s ({len(tool_trace)} native step(s))",
+        project_id=project_id, task_id=task_id, model_tier=f"agy:{actual_model}",
     )
 
     return {
         "engine": "agy",
         "provider": "antigravity_pro",
-        "model": model_name,
+        "model": actual_model,
         "tier": "flagship",
         "content": content,
         "session_id": conv_id,
@@ -370,7 +610,7 @@ async def _run_agy_stream(
     }
 
 
-async def _run_claude_stream(
+async def _run_claude_with_healing(
     db: OfficeDB,
     cfg: Settings,
     workspace_root: Path,
@@ -384,30 +624,87 @@ async def _run_claude_stream(
     dynamic_agents: Optional[dict[str, dict[str, str]]],
     emit_cb: Optional[EventEmitter],
     timeout_sec: float,
-    t0: float,
 ) -> dict[str, Any]:
     cli = _find_cli_binary(cfg.claude_code_cli)
     if not cli:
         raise RuntimeError("Claude Code CLI ('claude') is not installed.")
 
-    model_name, effort = CLAUDE_TIER_MAP.get(model_tier, CLAUDE_TIER_MAP["medium"])
+    candidates = CLAUDE_TIER_PREFS.get(model_tier, CLAUDE_TIER_PREFS["medium"])
+    active_session = session_id
+    last_err: Optional[Exception] = None
+
+    for attempt_idx, (model_name, effort) in enumerate(candidates, start=1):
+        try:
+            return await _run_claude_once(
+                db=db,
+                cli=cli,
+                workspace_root=workspace_root,
+                prompt=prompt,
+                role_label=role_label,
+                model_name=model_name,
+                effort=effort,
+                mode=mode,
+                project_id=project_id,
+                task_id=task_id,
+                session_id=active_session,
+                dynamic_agents=dynamic_agents,
+                emit_cb=emit_cb,
+                timeout_sec=timeout_sec,
+            )
+        except Exception as exc:
+            last_err = exc
+            err_kind = _classify_cli_error(str(exc))
+            if err_kind == "auth_required":
+                raise
+            if active_session and err_kind in ("stale_session", "model_or_flag_conflict", "runtime_error"):
+                active_session = None
+            if attempt_idx < len(candidates):
+                next_model = candidates[attempt_idx][0] or "CLI default"
+                await _emit(
+                    db, emit_cb, role_label, "auto_healing_retry",
+                    f"Auto-healing claude ({err_kind}): retrying with {next_model} (attempt {attempt_idx + 1}/{len(candidates)})",
+                    project_id=project_id, task_id=task_id, model_tier="auto-heal",
+                )
+                continue
+            break
+
+    raise RuntimeError(str(last_err) if last_err else "Claude Code CLI failed across all fallback models.")
+
+
+async def _run_claude_once(
+    db: OfficeDB,
+    cli: str,
+    workspace_root: Path,
+    prompt: str,
+    role_label: str,
+    model_name: Optional[str],
+    effort: Optional[str],
+    mode: str,
+    project_id: Optional[int],
+    task_id: Optional[int],
+    session_id: Optional[str],
+    dynamic_agents: Optional[dict[str, dict[str, str]]],
+    emit_cb: Optional[EventEmitter],
+    timeout_sec: float,
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
     perm_mode = "plan" if mode == "plan" else "bypassPermissions"
+    display_model = model_name or "claude-default"
 
     agents_file: Optional[Path] = None
-    cmd: list[str] = [
-        cli,
-        "-p",
-        "--model",
-        model_name,
-        "--effort",
-        effort,
+    cmd: list[str] = [cli, "-p"]
+    if model_name:
+        cmd.extend(["--model", model_name])
+    if effort:
+        cmd.extend(["--effort", effort])
+    cmd.extend([
         "--output-format",
         "stream-json",
         "--verbose",
         "--forward-subagent-text",
         "--permission-mode",
         perm_mode,
-    ]
+    ])
     if model_name == "opus":
         cmd.extend(["--fallback-model", "sonnet"])
     if session_id:
@@ -426,8 +723,8 @@ async def _run_claude_stream(
 
     await _emit(
         db, emit_cb, role_label, "pro_agent_started",
-        f"Claude Code ({model_name}, mode={perm_mode}) started in {workspace_root.name}",
-        project_id=project_id, task_id=task_id, model_tier=f"claude:{model_name}",
+        f"Claude Code ({display_model}, mode={perm_mode}) started in {workspace_root.name}",
+        project_id=project_id, task_id=task_id, model_tier=f"claude:{display_model}",
     )
 
     try:
@@ -489,7 +786,7 @@ async def _run_claude_stream(
                         await _emit(
                             db, emit_cb, role_label, "tool_running",
                             f"[claude] {summary}",
-                            project_id=project_id, task_id=task_id, model_tier=f"claude:{model_name}",
+                            project_id=project_id, task_id=task_id, model_tier=f"claude:{display_model}",
                         )
                     msg = frame.get("message") or {}
                     for block in msg.get("content") or []:
@@ -531,7 +828,7 @@ async def _run_claude_stream(
     db.record_usage(
         role=role_label,
         provider="claude_code_pro",
-        model=model_name,
+        model=display_model,
         tier="flagship",
         prompt_tokens=in_tokens,
         completion_tokens=out_tokens,
@@ -542,14 +839,14 @@ async def _run_claude_stream(
     )
     await _emit(
         db, emit_cb, role_label, "pro_agent_done",
-        f"Claude Code ({model_name}) finished in {duration_sec}s ({len(tool_trace)} native step(s))",
-        project_id=project_id, task_id=task_id, model_tier=f"claude:{model_name}",
+        f"Claude Code ({display_model}) finished in {duration_sec}s ({len(tool_trace)} native step(s))",
+        project_id=project_id, task_id=task_id, model_tier=f"claude:{display_model}",
     )
 
     return {
         "engine": "claude",
         "provider": "claude_code_pro",
-        "model": model_name,
+        "model": display_model,
         "tier": "flagship",
         "content": content,
         "session_id": sess_id,

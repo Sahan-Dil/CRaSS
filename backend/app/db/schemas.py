@@ -237,6 +237,7 @@ class WorkflowExecuteRequest(BaseModel):
     prod_branch: str = "main"
     preferred_engine: Literal["auto", "agy", "claude", "free"] = "auto"
     require_private: bool = False
+    resume_failed: bool = False
     stages_override: Optional[list[dict[str, Any]]] = None
 
 

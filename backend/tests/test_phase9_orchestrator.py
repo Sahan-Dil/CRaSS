@@ -419,3 +419,132 @@ def test_quick_chat_optional_folder_media_preview_and_safe_deletion(tmp_path: Pa
     assert del_ext.json()["removed_managed_folder"] is False
     assert keep_file.exists()
 
+
+def test_dynamic_self_healing_pro_orchestrator_and_workflow_resume(tmp_path: Path, monkeypatch):
+    from app.engine import pro_orchestrator as po
+
+    # 1. Verify effort-suffix conflict prevention and dynamic live model discovery
+    assert po._model_encodes_effort("gemini-4-hydrogen-medium") is True
+    assert po._model_encodes_effort("gemini-4-neon-low") is True
+    assert po._model_encodes_effort("gemini-pro-orchestrator-neon") is False
+
+    with patch.object(
+        po,
+        "discover_agy_models",
+        return_value=["gemini-5-future-low", "gemini-5-future-high", "gemini-pro-orchestrator-neon"],
+    ):
+        chain_fast = po.resolve_agy_candidate_chain("agy", "fast")
+        # Dynamically picked the future renamed model AND omitted --effort to prevent conflicts!
+        assert chain_fast[0] == ("gemini-5-future-low", None)
+        assert chain_fast[-1] == (None, None)
+
+        chain_orch = po.resolve_agy_candidate_chain("agy", "orchestrator")
+        assert chain_orch[0] == ("gemini-pro-orchestrator-neon", "high")
+
+    # 2. Verify self-healing retry on model/effort conflict + stale session drop
+    client, db = _setup_client(tmp_path, monkeypatch)
+    work_dir = tmp_path / "heal_ws"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    proj = _create_proj(db, name="HealTest", path=str(work_dir), stack="creative")
+
+    call_log: list[tuple] = []
+
+    async def flaky_agy_once(**kwargs):
+        call_log.append((kwargs["model_name"], kwargs["effort"], kwargs["session_id"]))
+        if len(call_log) == 1:
+            raise RuntimeError("Antigravity agent error: invalid model selection: conflicts with --effort=low")
+        return {
+            "engine": "agy",
+            "provider": "antigravity_pro",
+            "model": kwargs["model_name"] or "default",
+            "tier": "flagship",
+            "content": "Recovered cleanly!",
+            "session_id": "fresh-conv-2",
+            "tool_trace": [],
+            "prompt_tokens": 50,
+            "completion_tokens": 10,
+            "total_tokens": 60,
+            "duration_sec": 0.4,
+        }
+
+    import asyncio
+
+    with (
+        patch.object(po, "_find_cli_binary", return_value="agy.exe"),
+        patch.object(po, "discover_agy_models", return_value=["gemini-4-hydrogen-low", "gemini-4-neon-low"]),
+        patch.object(po, "_run_agy_once", side_effect=flaky_agy_once),
+    ):
+        healed = asyncio.run(
+            po._run_agy_with_healing(
+                db=db,
+                cfg=main_mod.settings,
+                workspace_root=work_dir,
+                prompt="Verify output",
+                role_label="qa",
+                model_tier="fast",
+                mode="auto",
+                project_id=proj["id"],
+                task_id=None,
+                session_id="old-stale-conv",
+                emit_cb=None,
+                timeout_sec=30.0,
+            )
+        )
+    assert healed["content"] == "Recovered cleanly!"
+    assert len(call_log) == 2
+    assert call_log[0][2] == "old-stale-conv"
+    assert call_log[1][2] is None  # stale session was automatically dropped on heal!
+
+    # 3. Verify Workflow Resume skips already-completed stages & preserves generated media!
+    (work_dir / "outputs").mkdir(parents=True, exist_ok=True)
+    (work_dir / "outputs" / "art.png").write_bytes(b"\x89PNG\r\n\x1a\nART")
+
+    wf = db.create_workflow(
+        project_id=proj["id"],
+        title="Artwork Pipeline",
+        goal="Generate art",
+        domain="photo_editing",
+        engine="agy",
+        stages=[
+            {"id": "s1", "name": "Concept", "role_title": "Designer", "description": "Prompt", "model_tier": "medium", "status": "done", "duration_sec": 10.0, "output_preview": "Prompt saved"},
+            {"id": "s2", "name": "Render", "role_title": "Artist", "description": "Render", "model_tier": "medium", "status": "done", "duration_sec": 20.0, "output_preview": "Saved outputs/art.png"},
+            {"id": "s3", "name": "Visual QA", "role_title": "Reviewer", "description": "QA", "model_tier": "fast", "status": "failed", "duration_sec": 2.0, "output_preview": "failed"},
+        ],
+        git_plan={"enabled": False},
+    )
+    db.update_workflow(wf["id"], status="failed")
+
+    invoked_stages: list[str] = []
+
+    async def resume_agent(**kwargs):
+        invoked_stages.append(kwargs["role_label"])
+        return {
+            "engine": "agy",
+            "provider": "antigravity_pro",
+            "model": "gemini-4-hydrogen-low",
+            "tier": "flagship",
+            "content": "QA passed on outputs/art.png!",
+            "session_id": "conv-resumed",
+            "tool_trace": [],
+            "prompt_tokens": 30,
+            "completion_tokens": 15,
+            "total_tokens": 45,
+            "duration_sec": 1.1,
+        }
+
+    with (
+        patch("app.engine.workflow_engine.select_active_pro_engine", return_value="agy"),
+        patch("app.engine.workflow_engine.run_native_pro_agent", side_effect=resume_agent),
+    ):
+        res_resp = client.post(
+            f"/api/workflows/{wf['id']}/execute",
+            json={"resume_failed": True, "create_branch": False, "auto_update_skills": True},
+        )
+    assert res_resp.status_code == 200, res_resp.text
+    res_data = res_resp.json()
+    assert res_data["workflow"]["status"] == "human_review"
+    # Only Stage 3 ('reviewer') ran! Stages 1 & 2 were skipped cleanly!
+    assert invoked_stages == ["reviewer"]
+    assert any(m["rel_path"] == "outputs/art.png" for m in res_data["assistant_message"]["metadata"]["media_files"])
+
+
