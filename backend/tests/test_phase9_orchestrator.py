@@ -36,6 +36,7 @@ def _setup_client(tmp_path: Path, monkeypatch) -> tuple[TestClient, OfficeDB]:
         projects_root=str(tmp_path / "ws"),
         knowledge_dir=str(tmp_path / "knowledge"),
         skills_dir=str(tmp_path / "skills"),
+        workspaces_dir=str(tmp_path / "managed_ws"),
         enable_google_one_pro=False,
         enable_claude_code_pro=False,
         gemini_api_key="test-key",
@@ -344,3 +345,77 @@ def test_extensions_and_project_skills_endpoints(tmp_path: Path, monkeypatch):
     assert list_resp.status_code == 200
     names = [s["name"] for s in list_resp.json()["project_skills"]]
     assert "godot-scene-rules" in names
+
+
+def test_quick_chat_optional_folder_media_preview_and_safe_deletion(tmp_path: Path, monkeypatch):
+    client, db = _setup_client(tmp_path, monkeypatch)
+
+    # 1. Create a zero-setup Quick Chat (auto-managed scratch folder)
+    qc_resp = client.post("/api/chats/new", json={"title": "Logo Brainstorm"})
+    assert qc_resp.status_code == 200, qc_resp.text
+    qc = qc_resp.json()
+    assert qc["kind"] == "quick_chat"
+    assert qc["is_managed_workspace"] is True
+    qc_path = Path(qc["path"])
+    assert qc_path.exists() and qc_path.is_dir()
+
+    # 2. Simulate generated image inside Quick Chat folder & test sandboxed file serving + media listing
+    img_file = qc_path / "logo.png"
+    img_file.write_bytes(b"\x89PNG\r\n\x1a\nFAKEPNGDATA")
+    media_resp = client.get(f"/api/projects/{qc['id']}/media")
+    assert media_resp.status_code == 200
+    media_list = media_resp.json()
+    assert len(media_list) == 1
+    assert media_list[0]["media_type"] == "image"
+    assert media_list[0]["rel_path"] == "logo.png"
+
+    file_resp = client.get(f"/api/projects/{qc['id']}/files/logo.png")
+    assert file_resp.status_code == 200
+    assert file_resp.content.startswith(b"\x89PNG")
+
+    # Path traversal outside project folder must be blocked!
+    traversal = client.get(f"/api/projects/{qc['id']}/files/../crass_p9.db")
+    assert traversal.status_code in (400, 403, 404)
+
+    # Clear chat history works cleanly without deleting the chat
+    db.add_chat_message(qc["id"], "user", "make a logo")
+    clr = client.delete(f"/api/projects/{qc['id']}/chat")
+    assert clr.status_code == 200
+    assert clr.json()["deleted_messages"] == 1
+    assert db.list_chat_messages(qc["id"]) == []
+
+    # Delete Quick Chat WITH delete_managed_files=true -> deletes managed scratch folder cleanly
+    del_qc = client.delete(f"/api/projects/{qc['id']}?delete_managed_files=true")
+    assert del_qc.status_code == 200
+    assert del_qc.json()["removed_managed_folder"] is True
+    assert not qc_path.exists()
+
+    # 3. Create a creative Project WITHOUT specifying a root folder (auto_create_folder=true)
+    auto_proj_resp = client.post(
+        "/api/workspace/create-project",
+        json={"name": "Product Launch Video", "auto_create_folder": True},
+    )
+    assert auto_proj_resp.status_code == 200, auto_proj_resp.text
+    auto_proj = auto_proj_resp.json()
+    assert auto_proj["is_managed_workspace"] is True
+    assert Path(auto_proj["path"]).exists()
+
+    # 4. External codebase project: even if delete_managed_files=true is passed, external files MUST NEVER be deleted!
+    ext_dir = tmp_path / "external_codebase"
+    ext_dir.mkdir(parents=True, exist_ok=True)
+    keep_file = ext_dir / "important.ts"
+    keep_file.write_text("export const safe = true;\n", encoding="utf-8")
+
+    ext_proj_resp = client.post(
+        "/api/workspace/create-project",
+        json={"name": "ExternalCode", "path": str(ext_dir), "auto_create_folder": False},
+    )
+    assert ext_proj_resp.status_code == 200
+    ext_proj = ext_proj_resp.json()
+    assert ext_proj["is_managed_workspace"] is False
+
+    del_ext = client.delete(f"/api/projects/{ext_proj['id']}?delete_managed_files=true")
+    assert del_ext.status_code == 200
+    assert del_ext.json()["removed_managed_folder"] is False
+    assert keep_file.exists()
+

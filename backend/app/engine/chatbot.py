@@ -15,7 +15,12 @@ from app.engine.github_ops import (
 from app.engine.indexer import load_workspace_knowledge
 from app.engine.pipeline import EventEmitter, _extract_json, run_task_pipeline
 from app.engine.pro_orchestrator import run_native_pro_agent, select_active_pro_engine
+from app.engine.rollback import (
+    capture_multi_repo_baseline,
+    record_diff_snapshots_from_baseline,
+)
 from app.engine.skills import append_learned_skill, load_context_skills
+from app.engine.workspace import extract_media_entries
 from app.engine.workflow_engine import plan_dynamic_workflow
 from app.engine.tools import (
     discover_repo_db_urls,
@@ -103,11 +108,18 @@ async def _run_agentic_tool_chat(
         all_projects_summary = db.get_all_projects_context_summary() if project.get("is_default") else ""
         history = db.list_chat_messages(project_id=project["id"], limit=8)
         history_txt = "\n".join(f"{m['sender']}: {m['content'][:400]}" for m in history[:-1])
+        is_scratch = bool(project.get("is_managed_workspace")) or project.get("kind") == "quick_chat"
+        run_mode = "auto" if is_scratch else "plan"
+        safety_rule = (
+            "Save any generated images, videos, audio, or scripts directly into the workspace root folder so the user can preview them immediately."
+            if is_scratch
+            else "Stay strictly read-only (do NOT modify or edit files unless asked)."
+        )
         native_prompt = (
-            f"You are assisting on project '{project['name']}' (root: {workspace_root}).\n"
-            f"Role focus: {role.value}. Stay strictly read-only (do NOT modify or edit files unless asked).\n"
+            f"You are assisting on '{project['name']}' (folder: {workspace_root}).\n"
+            f"Role focus: {role.value}. {safety_rule}\n"
             "Never use the em-dash character anywhere; use regular hyphens (-).\n"
-            "Inspect real files, logs, git status, or run read-only checks directly before answering.\n"
+            "Inspect real files, logs, git status, or run checks directly before answering.\n"
             + (f"\nProject Scope: {project.get('description')}\n" if project.get("description") else "")
             + (f"\nSaved Context Notes:\n{project.get('context_notes')}\n" if project.get("context_notes") else "")
             + (f"\nAll Projects Summary:\n{all_projects_summary}\n" if all_projects_summary else "")
@@ -115,8 +127,9 @@ async def _run_agentic_tool_chat(
             + (f"\nShared Rules:\n{shared_skills[:1000]}\n" if shared_skills else "")
             + (f"\nAdditional Evidence:\n{extra_context}\n" if extra_context else "")
             + (f"\nRecent Chat:\n{history_txt}\n" if history_txt else "")
-            + f"\nUser Question:\n{user_message}"
+            + f"\nUser Request:\n{user_message}"
         )
+        baseline = capture_multi_repo_baseline(workspace_root) if is_scratch else None
         try:
             pro_res = await run_native_pro_agent(
                 db=db,
@@ -127,14 +140,33 @@ async def _run_agentic_tool_chat(
                 prompt=native_prompt,
                 role_label=role.value,
                 model_tier="high" if role == AgentRole.DEBUGGER else "medium",
-                mode="plan",
+                mode=run_mode,
                 project_id=project["id"],
                 emit_cb=emit_cb,
                 timeout_sec=240.0,
             )
+            media_files: list[dict[str, Any]] = []
+            written_files: list[str] = []
+            if baseline is not None:
+                # Detect newly created media/files in managed quick-chat / creative folder
+                tmp_task = db.create_task(
+                    project_id=project["id"],
+                    title=f"Chat output: {user_message[:80]}",
+                    description=user_message,
+                )
+                written_files = record_diff_snapshots_from_baseline(
+                    db, project["id"], tmp_task["id"], workspace_root, baseline
+                )
+                media_files = extract_media_entries(workspace_root, written_files)
+                if not written_files:
+                    # Clean up empty placeholder task if chat only answered text
+                    with db.connect() as conn:
+                        conn.execute("DELETE FROM tasks WHERE id = ?", (tmp_task["id"],))
             return {
                 "answer": pro_res["content"],
                 "tool_trace": pro_res["tool_trace"],
+                "media_files": media_files,
+                "written_files": written_files,
                 "llm": {
                     "provider": pro_res["provider"],
                     "model": pro_res["model"],
@@ -526,6 +558,8 @@ async def handle_project_chat(
             "model": llm_meta.get("model"),
             "cost_usd": llm_meta.get("cost_usd", 0.0),
             "tool_trace": agent_res["tool_trace"],
+            "media_files": agent_res.get("media_files") or [],
+            "written_files": agent_res.get("written_files") or [],
         },
     )
     return {

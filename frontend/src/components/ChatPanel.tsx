@@ -3,6 +3,8 @@ import {
   Bot,
   Bug,
   Code2,
+  Download,
+  FolderOpen,
   GitBranch,
   Lock,
   MessageSquare,
@@ -12,9 +14,10 @@ import {
   RotateCcw,
   Send,
   Sparkles,
+  Trash2,
   User,
 } from "lucide-react";
-import type { ChatMessage, Project, RewindResult, WorkflowItem } from "../types";
+import type { ChatMessage, MediaFileItem, Project, RewindResult, WorkflowItem } from "../types";
 
 interface ChatPanelProps {
   project: Project | null;
@@ -24,6 +27,8 @@ interface ChatPanelProps {
   executingWorkflowId: number | null;
   showRightPanel: boolean;
   onToggleRightPanel: () => void;
+  onOpenFolder: () => Promise<void>;
+  onClearChat: () => Promise<void>;
   onSend: (
     message: string,
     mode: "chat" | "debug" | "assign_task" | "plan_workflow",
@@ -53,6 +58,8 @@ export function ChatPanel({
   executingWorkflowId,
   showRightPanel,
   onToggleRightPanel,
+  onOpenFolder,
+  onClearChat,
   onSend,
   onRewindChat,
   onExecuteWorkflow,
@@ -143,23 +150,45 @@ export function ChatPanel({
           <p className="truncate text-[11px] text-slate-400">{project.path}</p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => void onOpenFolder()}
+            title="Open output / workspace folder in Explorer"
+            className="flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:border-emerald-500 hover:text-white"
+          >
+            <FolderOpen className="h-3.5 w-3.5 text-emerald-400" /> Folder
+          </button>
           <a
             href={project.vscode_uri}
-            className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-indigo-500 hover:text-white"
+            className="flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:border-indigo-500 hover:text-white"
           >
-            <Code2 className="h-3.5 w-3.5 text-sky-400" /> Open in VS Code
+            <Code2 className="h-3.5 w-3.5 text-sky-400" /> VS Code
           </a>
+          {messages.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                if (window.confirm(`Clear all chat messages in "${project.name}"?`)) {
+                  void onClearChat();
+                }
+              }}
+              title="Clear chat history"
+              className="flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-300 hover:border-rose-500/60 hover:text-rose-200"
+            >
+              <Trash2 className="h-3.5 w-3.5" /> Clear
+            </button>
+          )}
           <button
             type="button"
             onClick={onToggleRightPanel}
-            className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+            className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
               showRightPanel
                 ? "border-indigo-500/60 bg-indigo-600/20 text-indigo-200"
                 : "border-slate-700 bg-slate-800 text-slate-300 hover:text-white"
             }`}
           >
-            <PanelRight className="h-3.5 w-3.5" /> Control Plane
+            <PanelRight className="h-3.5 w-3.5" /> Panel
           </button>
         </div>
       </header>
@@ -246,6 +275,56 @@ export function ChatPanel({
                 <pre className="whitespace-pre-wrap font-sans text-[13px]">
                   {m.content}
                 </pre>
+
+                {/* Inline Media Previews (Generated Images, Videos, Audio) */}
+                {!isUser &&
+                  Array.isArray(m.metadata?.media_files) &&
+                  (m.metadata.media_files as MediaFileItem[]).length > 0 && (
+                    <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      {(m.metadata.media_files as MediaFileItem[]).map((mf) => {
+                        const url = `/api/projects/${project.id}/files/${mf.rel_path
+                          .split("/")
+                          .map(encodeURIComponent)
+                          .join("/")}`;
+                        return (
+                          <div
+                            key={mf.rel_path}
+                            className="overflow-hidden rounded-xl border border-slate-800 bg-slate-950 p-2"
+                          >
+                            {mf.media_type === "image" && (
+                              <a href={url} target="_blank" rel="noreferrer">
+                                <img
+                                  src={url}
+                                  alt={mf.filename}
+                                  className="max-h-60 w-full rounded-lg object-contain bg-slate-900"
+                                />
+                              </a>
+                            )}
+                            {mf.media_type === "video" && (
+                              <video
+                                src={url}
+                                controls
+                                className="max-h-60 w-full rounded-lg bg-black"
+                              />
+                            )}
+                            {mf.media_type === "audio" && (
+                              <audio src={url} controls className="w-full" />
+                            )}
+                            <div className="mt-1.5 flex items-center justify-between gap-2 text-[10.5px] text-slate-400">
+                              <span className="truncate font-mono">{mf.filename}</span>
+                              <a
+                                href={url}
+                                download={mf.filename}
+                                className="flex shrink-0 items-center gap-1 rounded bg-slate-800 px-1.5 py-0.5 text-slate-200 hover:bg-indigo-600"
+                              >
+                                <Download className="h-3 w-3" /> Save
+                              </a>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
 
                 {/* Interactive Workflow Plan Approval Card */}
                 {isPlanCard && embeddedWf && (

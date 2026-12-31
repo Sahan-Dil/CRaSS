@@ -45,14 +45,43 @@ export const api = {
     req<{ repos_count: number; indexed_at: string }>(`/api/projects/${projectId}/index`, {
       method: "POST",
     }),
-  createWorkspaceProject: (name: string, path: string, description = "") =>
+  createWorkspaceProject: (
+    name: string,
+    path: string,
+    description = "",
+    auto_create_folder = false
+  ) =>
     req<Project>("/api/workspace/create-project", {
       method: "POST",
-      body: JSON.stringify({ name, path: path || null, description, scaffold_docs: false }),
+      body: JSON.stringify({
+        name,
+        path: path.trim() ? path.trim() : null,
+        description,
+        auto_create_folder,
+        scaffold_docs: false,
+      }),
     }),
-  deleteProject: (projectId: number) =>
-    req<{ deleted: boolean; project_id: number }>(`/api/projects/${projectId}`, {
+  createQuickChat: (title = "", description = "") =>
+    req<Project>("/api/chats/new", {
+      method: "POST",
+      body: JSON.stringify({ title: title.trim() || null, description }),
+    }),
+  deleteProject: (projectId: number, delete_managed_files = false) =>
+    req<{
+      deleted: boolean;
+      project_id: number;
+      kind?: string;
+      removed_managed_folder?: boolean;
+    }>(`/api/projects/${projectId}?delete_managed_files=${delete_managed_files ? "true" : "false"}`, {
       method: "DELETE",
+    }),
+  clearChatHistory: (projectId: number) =>
+    req<{ cleared: boolean; deleted_messages: number }>(`/api/projects/${projectId}/chat`, {
+      method: "DELETE",
+    }),
+  openProjectFolder: (projectId: number) =>
+    req<{ opened: boolean; path: string }>(`/api/projects/${projectId}/open-folder`, {
+      method: "POST",
     }),
   registerExistingProject: (path: string, scaffold_docs = false) =>
     req<Project>("/api/projects", {

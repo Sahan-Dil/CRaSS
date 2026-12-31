@@ -10,11 +10,20 @@ export interface Project {
   handbook_path: string;
   agents_md_path: string;
   is_default?: boolean;
+  kind?: "project" | "quick_chat";
+  is_managed_workspace?: boolean;
   description?: string;
   context_notes?: string;
   vscode_uri: string;
   created_at: string;
   updated_at: string;
+}
+
+export interface MediaFileItem {
+  rel_path: string;
+  filename: string;
+  media_type: "image" | "video" | "audio";
+  size_bytes: number;
 }
 
 export interface WorkspaceDir {

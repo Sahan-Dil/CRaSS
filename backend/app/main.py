@@ -1,4 +1,7 @@
+import os
 import shutil
+import subprocess
+import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Optional
@@ -25,6 +28,7 @@ from app.db.schemas import (
     ProjectCreate,
     ProjectOut,
     ProjectSkillGenerateRequest,
+    QuickChatCreateRequest,
     RouterCompleteRequest,
     RouterSettingsUpdate,
     SkillAppendRequest,
@@ -74,8 +78,10 @@ from app.engine.workflow_engine import (
     plan_dynamic_workflow,
 )
 from app.engine.workspace import (
+    allocate_managed_workspace,
     create_project_in_workspace,
     discover_workspace_directories,
+    extract_media_entries,
 )
 from app.engine.worktree import (
     WorktreeError,
@@ -295,32 +301,37 @@ async def workspace_create_project(payload: WorkspaceProjectCreateRequest) -> di
             project_path=payload.path,
             description=payload.description,
             scaffold_docs=payload.scaffold_docs,
+            auto_create_folder=payload.auto_create_folder,
+            managed_root=settings.resolved_workspaces_dir(),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     scan = created["scan"]
+    is_managed = bool(created.get("is_managed_workspace"))
     project = get_db().upsert_project(
         name=created["name"],
         path=created["path"],
-        primary_stack=scan["primary_stack"],
-        detected_tools=scan["detected_tools"],
+        primary_stack="creative" if is_managed else scan["primary_stack"],
+        detected_tools=["Auto Storage"] if is_managed else scan["detected_tools"],
         package_manager=scan["package_manager"],
         gates=scan["gates"],
         default_branch=scan["default_branch"],
         is_default=False,
         description=created["description"],
+        kind="project",
+        is_managed_workspace=is_managed,
     )
-    # Auto-index this project's root folder so context is immediately ready for live debugging
-    try:
-        index_workspace_codebase(
-            workspace_root=Path(project["path"]),
-            templates_dir=settings.resolved_templates_dir(),
-            knowledge_dir=settings.resolved_knowledge_dir(),
-            skills_dir=settings.resolved_skills_dir(),
-        )
-    except Exception:
-        pass
+    if not is_managed:
+        try:
+            index_workspace_codebase(
+                workspace_root=Path(project["path"]),
+                templates_dir=settings.resolved_templates_dir(),
+                knowledge_dir=settings.resolved_knowledge_dir(),
+                skills_dir=settings.resolved_skills_dir(),
+            )
+        except Exception:
+            pass
     event = get_db().record_event(
         role="sse",
         status="project_created",
@@ -330,6 +341,40 @@ async def workspace_create_project(payload: WorkspaceProjectCreateRequest) -> di
     )
     await hub.broadcast({"type": "agent_event", "event": event})
     return project
+
+
+@app.post("/api/chats/new", response_model=ProjectOut)
+async def create_quick_chat(payload: QuickChatCreateRequest = QuickChatCreateRequest()) -> dict[str, Any]:
+    """Creates a zero-setup Quick Chat with an auto-managed scratch folder for images, videos, scripts, or brainstorming."""
+    existing_chats = [p for p in get_db().list_projects() if p.get("kind") == "quick_chat"]
+    title = (payload.title or "").strip() or f"Quick Chat #{len(existing_chats) + 1}"
+    chat_dir = allocate_managed_workspace(
+        settings.resolved_workspaces_dir(),
+        f"chat-{title}",
+        unique_suffix=True,
+    )
+    chat_proj = get_db().upsert_project(
+        name=title,
+        path=str(chat_dir),
+        primary_stack="quick_chat",
+        detected_tools=["Scratch Storage"],
+        package_manager="none",
+        gates=[],
+        default_branch="main",
+        is_default=False,
+        description=payload.description.strip() or "Quick chat & media/script scratchpad",
+        kind="quick_chat",
+        is_managed_workspace=True,
+    )
+    event = get_db().record_event(
+        role="human",
+        status="quick_chat_created",
+        message=f"Started '{chat_proj['name']}'",
+        project_id=chat_proj["id"],
+        model_tier="deterministic",
+    )
+    await hub.broadcast({"type": "agent_event", "event": event})
+    return chat_proj
 
 
 # ------------------------------------------------------------------------------
@@ -571,16 +616,108 @@ async def index_project_root(project_id: int) -> dict[str, Any]:
 
 
 @app.delete("/api/projects/{project_id}")
-async def delete_project(project_id: int) -> dict[str, Any]:
+async def delete_project(
+    project_id: int,
+    delete_managed_files: bool = Query(default=False),
+) -> dict[str, Any]:
     project = get_db().get_project(project_id)
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
     if project.get("is_default"):
         raise HTTPException(status_code=400, detail="Default master project cannot be deleted.")
+
+    removed_folder = False
+    if delete_managed_files and project.get("is_managed_workspace"):
+        managed_root = settings.resolved_workspaces_dir().resolve()
+        target_dir = Path(project["path"]).resolve()
+        # Strict safety check: ONLY ever delete folders strictly inside CRaSS/workspaces/
+        try:
+            target_dir.relative_to(managed_root)
+            if target_dir != managed_root and target_dir.exists() and target_dir.is_dir():
+                shutil.rmtree(target_dir, ignore_errors=True)
+                removed_folder = True
+        except ValueError:
+            removed_folder = False
+
     deleted = get_db().delete_project(project_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Project not found")
-    return {"deleted": True, "project_id": project_id}
+    return {
+        "deleted": True,
+        "project_id": project_id,
+        "kind": project.get("kind", "project"),
+        "removed_managed_folder": removed_folder,
+    }
+
+
+@app.delete("/api/projects/{project_id}/chat")
+async def clear_project_chat_history(project_id: int) -> dict[str, Any]:
+    """Clears all chat messages in a project or quick chat without deleting the project."""
+    if not get_db().get_project(project_id):
+        raise HTTPException(status_code=404, detail="Project not found")
+    cleared = get_db().clear_project_chat(project_id)
+    return {"cleared": True, "project_id": project_id, "deleted_messages": cleared}
+
+
+@app.get("/api/projects/{project_id}/files/{file_path:path}")
+async def serve_project_file(project_id: int, file_path: str):
+    """Securely serves generated media or output files strictly from inside the project's folder."""
+    project = get_db().get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    root = Path(project["path"]).resolve()
+    cleaned = file_path.strip().lstrip("/\\")
+    if not cleaned or ".." in Path(cleaned).parts:
+        raise HTTPException(status_code=400, detail="Invalid file path")
+    target = (root / cleaned).resolve()
+    try:
+        target.relative_to(root)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail="Access outside project root denied") from exc
+    if not target.exists() or not target.is_file():
+        raise HTTPException(status_code=404, detail="File not found")
+    return FileResponse(str(target))
+
+
+@app.get("/api/projects/{project_id}/media")
+async def list_project_media(project_id: int) -> list[dict[str, Any]]:
+    """Lists generated images, videos, and audio files inside a project's workspace folder."""
+    project = get_db().get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    root = Path(project["path"]).resolve()
+    if not root.exists():
+        return []
+    rel_paths: list[str] = []
+    skip = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist"}
+    for item in root.rglob("*"):
+        if len(rel_paths) >= 200:
+            break
+        if any(p in skip for p in item.parts):
+            continue
+        if item.is_file():
+            rel_paths.append(str(item.relative_to(root)).replace("\\", "/"))
+    return extract_media_entries(root, rel_paths)
+
+
+@app.post("/api/projects/{project_id}/open-folder")
+async def open_project_folder(project_id: int) -> dict[str, Any]:
+    """Opens the project's root or auto-managed output folder in the local OS file explorer."""
+    project = get_db().get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    root = Path(project["path"]).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    try:
+        if sys.platform.startswith("win"):
+            os.startfile(str(root))  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(root)])
+        else:
+            subprocess.Popen(["xdg-open", str(root)])
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Could not open folder: {exc}") from exc
+    return {"opened": True, "path": str(root)}
 
 
 @app.get("/api/projects/{project_id}/chat")

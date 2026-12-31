@@ -30,6 +30,7 @@ from app.engine.rollback import (
     record_diff_snapshots_from_baseline,
 )
 from app.engine.skills import append_learned_skill, load_context_skills
+from app.engine.workspace import extract_media_entries
 from app.router.providers import MultiProviderRouter
 
 DYNAMIC_PLANNER_PROMPT = """You are CRaSS Chief AI Orchestrator.
@@ -693,6 +694,8 @@ async def execute_dynamic_workflow(
         },
     )
 
+    media_files = extract_media_entries(workspace_root, written_files)
+
     bot_msg = db.add_chat_message(
         project_id=project["id"],
         sender="assistant",
@@ -715,6 +718,7 @@ async def execute_dynamic_workflow(
             "task_id": task_id,
             "engine": active_engine,
             "written_files": written_files,
+            "media_files": media_files,
             "rollback_available": True,
         },
     )

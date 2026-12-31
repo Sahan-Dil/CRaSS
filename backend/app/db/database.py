@@ -21,6 +21,8 @@ CREATE TABLE IF NOT EXISTS projects (
     handbook_path TEXT NOT NULL DEFAULT 'docs/PROJECT_HANDBOOK.md',
     agents_md_path TEXT NOT NULL DEFAULT 'AGENTS.md',
     is_default INTEGER NOT NULL DEFAULT 0,
+    kind TEXT NOT NULL DEFAULT 'project',
+    is_managed_workspace INTEGER NOT NULL DEFAULT 0,
     description TEXT NOT NULL DEFAULT '',
     context_notes TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
@@ -274,6 +276,12 @@ class OfficeDB:
                     conn.execute("ALTER TABLE projects ADD COLUMN description TEXT NOT NULL DEFAULT ''")
                 if "context_notes" not in proj_cols:
                     conn.execute("ALTER TABLE projects ADD COLUMN context_notes TEXT NOT NULL DEFAULT ''")
+                if "kind" not in proj_cols:
+                    conn.execute("ALTER TABLE projects ADD COLUMN kind TEXT NOT NULL DEFAULT 'project'")
+                if "is_managed_workspace" not in proj_cols:
+                    conn.execute(
+                        "ALTER TABLE projects ADD COLUMN is_managed_workspace INTEGER NOT NULL DEFAULT 0"
+                    )
 
     # ---- Runtime Settings (Persists Google One Pro toggle, caps, etc.) ----
 
@@ -414,6 +422,8 @@ class OfficeDB:
             "handbook_path": row["handbook_path"],
             "agents_md_path": row["agents_md_path"],
             "is_default": bool(row["is_default"]),
+            "kind": row["kind"] if "kind" in row.keys() else "project",
+            "is_managed_workspace": bool(row["is_managed_workspace"]) if "is_managed_workspace" in row.keys() else False,
             "description": row["description"],
             "context_notes": row["context_notes"],
             "vscode_uri": path_to_vscode_uri(row["path"]),
@@ -432,6 +442,8 @@ class OfficeDB:
         default_branch: str,
         is_default: bool = False,
         description: str = "",
+        kind: str = "project",
+        is_managed_workspace: bool = False,
     ) -> dict[str, Any]:
         now = utc_now()
         norm_path = str(Path(path).resolve())
@@ -440,9 +452,11 @@ class OfficeDB:
                 existing = conn.execute(
                     "SELECT id FROM projects WHERE is_default = 1 LIMIT 1"
                 ).fetchone()
+            elif kind == "quick_chat":
+                existing = None
             else:
                 existing = conn.execute(
-                    "SELECT id FROM projects WHERE LOWER(name) = LOWER(?) AND is_default = 0",
+                    "SELECT id FROM projects WHERE LOWER(name) = LOWER(?) AND is_default = 0 AND kind = 'project'",
                     (name,),
                 ).fetchone()
             if existing:
@@ -450,7 +464,8 @@ class OfficeDB:
                     """
                     UPDATE projects
                     SET name=?, path=?, primary_stack=?, detected_tools_json=?, package_manager=?,
-                        gates_json=?, default_branch=?, description=CASE WHEN ? != '' THEN ? ELSE description END,
+                        gates_json=?, default_branch=?, kind=?, is_managed_workspace=?,
+                        description=CASE WHEN ? != '' THEN ? ELSE description END,
                         updated_at=?
                     WHERE id=?
                     """,
@@ -462,6 +477,8 @@ class OfficeDB:
                         package_manager,
                         json.dumps(gates),
                         default_branch,
+                        kind,
+                        1 if is_managed_workspace else 0,
                         description,
                         description,
                         now,
@@ -474,8 +491,9 @@ class OfficeDB:
                     """
                     INSERT INTO projects (
                         name, path, primary_stack, detected_tools_json, package_manager,
-                        gates_json, default_branch, is_default, description, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        gates_json, default_branch, is_default, kind, is_managed_workspace,
+                        description, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         name,
@@ -486,6 +504,8 @@ class OfficeDB:
                         json.dumps(gates),
                         default_branch,
                         1 if is_default else 0,
+                        kind,
+                        1 if is_managed_workspace else 0,
                         description,
                         now,
                         now,
@@ -826,6 +846,14 @@ class OfficeDB:
             cur = conn.execute(
                 "DELETE FROM chat_messages WHERE project_id = ? AND id >= ?",
                 (project_id, from_message_id),
+            )
+            return int(cur.rowcount)
+
+    def clear_project_chat(self, project_id: int) -> int:
+        with self.connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM chat_messages WHERE project_id = ?",
+                (project_id,),
             )
             return int(cur.rowcount)
 

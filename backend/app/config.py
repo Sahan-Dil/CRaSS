@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     templates_dir: str = str(REPO_ROOT / "templates")
     skills_dir: str = str(REPO_ROOT / "skills")
     knowledge_dir: str = str(REPO_ROOT / "knowledge")
+    workspaces_dir: str = str(REPO_ROOT / "workspaces")
 
     # Live runtime toggles (initial defaults; overridden by SQLite office_settings)
     enable_claude_code_pro: bool = False
@@ -94,6 +95,13 @@ class Settings(BaseSettings):
         p = Path(self.knowledge_dir)
         if not p.is_absolute():
             p = (REPO_ROOT / p).resolve()
+        return p
+
+    def resolved_workspaces_dir(self) -> Path:
+        p = Path(self.workspaces_dir)
+        if not p.is_absolute():
+            p = (REPO_ROOT / p).resolve()
+        p.mkdir(parents=True, exist_ok=True)
         return p
 
 

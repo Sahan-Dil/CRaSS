@@ -55,6 +55,8 @@ class ProjectOut(BaseModel):
     handbook_path: str
     agents_md_path: str
     is_default: bool = False
+    kind: str = "project"
+    is_managed_workspace: bool = False
     description: str = ""
     context_notes: str = ""
     vscode_uri: str
@@ -180,16 +182,25 @@ class WorkspaceProjectCreateRequest(BaseModel):
     name: str = Field(..., min_length=2, max_length=80)
     description: str = Field(
         default="",
-        description="Short scope of this logical project inside the shared workspace (e.g. Recordroom module).",
+        description="Short scope of this project (e.g. Recordroom, YouTube Promo Video, Image Gen).",
     )
     path: Optional[str] = Field(
         default=None,
-        description="Optional override path; defaults to the shared Workspace Root.",
+        description="Optional root folder path. Leave blank with auto_create_folder=true for auto-managed storage.",
+    )
+    auto_create_folder: bool = Field(
+        default=False,
+        description="If true and path is blank, creates a clean isolated folder under CRaSS/workspaces/<slug>.",
     )
     scaffold_docs: bool = Field(
         default=False,
         description="Optional: scaffold AGENTS.md & docs/PROJECT_HANDBOOK.md (never creates a Git repo).",
     )
+
+
+class QuickChatCreateRequest(BaseModel):
+    title: Optional[str] = Field(default=None, max_length=80)
+    description: str = ""
 
 
 class SkillAppendRequest(BaseModel):

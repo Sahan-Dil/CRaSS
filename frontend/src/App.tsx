@@ -133,22 +133,72 @@ export function App() {
     }
   };
 
-  const handleCreateProject = async (name: string, rootPath: string, description: string) => {
+  const handleCreateProject = async (
+    name: string,
+    rootPath: string,
+    description: string,
+    autoCreateFolder: boolean
+  ) => {
     try {
-      const created = await api.createWorkspaceProject(name, rootPath, description);
+      const created = await api.createWorkspaceProject(
+        name,
+        rootPath,
+        description,
+        autoCreateFolder
+      );
       await refreshCore();
       setSelectedProjectId(created.id);
-      notify(`Created project '${created.name}' and scanned its root context.`);
+      notify(
+        autoCreateFolder
+          ? `Created '${created.name}' with auto-managed output folder.`
+          : `Created project '${created.name}' and scanned its root context.`
+      );
     } catch (err) {
       notify(String(err), true);
     }
   };
 
-  const handleDeleteProject = async (projectId: number) => {
+  const handleCreateQuickChat = async (title?: string) => {
     try {
-      await api.deleteProject(projectId);
+      const created = await api.createQuickChat(title || "");
       await refreshCore();
-      notify("Project deleted from CRaSS (local files untouched).");
+      setSelectedProjectId(created.id);
+      notify(`Started '${created.name}' with automatic output storage.`);
+    } catch (err) {
+      notify(String(err), true);
+    }
+  };
+
+  const handleDeleteProject = async (projectId: number, deleteManagedFiles: boolean) => {
+    try {
+      const res = await api.deleteProject(projectId, deleteManagedFiles);
+      await refreshCore();
+      notify(
+        res.removed_managed_folder
+          ? "Deleted along with its auto-managed output folder."
+          : "Deleted from CRaSS (files on disk untouched)."
+      );
+    } catch (err) {
+      notify(String(err), true);
+    }
+  };
+
+  const handleOpenFolder = async () => {
+    if (!selectedProjectId) return;
+    try {
+      const res = await api.openProjectFolder(selectedProjectId);
+      notify(`Opened folder: ${res.path}`);
+    } catch (err) {
+      notify(String(err), true);
+    }
+  };
+
+  const handleClearChat = async () => {
+    if (!selectedProjectId) return;
+    try {
+      const res = await api.clearChatHistory(selectedProjectId);
+      await refreshProjectData(selectedProjectId);
+      notify(`Cleared ${res.deleted_messages} chat message(s).`);
     } catch (err) {
       notify(String(err), true);
     }
@@ -242,6 +292,7 @@ export function App() {
         onSelectProject={setSelectedProjectId}
         onIndexProject={handleIndexProject}
         onCreateProject={handleCreateProject}
+        onCreateQuickChat={handleCreateQuickChat}
         onDeleteProject={handleDeleteProject}
         onToggleSetting={handleToggleSetting}
         onRefresh={() => {
@@ -258,6 +309,8 @@ export function App() {
         executingWorkflowId={executingWorkflowId}
         showRightPanel={showRightPanel}
         onToggleRightPanel={() => setShowRightPanel((s) => !s)}
+        onOpenFolder={handleOpenFolder}
+        onClearChat={handleClearChat}
         onSend={handleSendChat}
         onRewindChat={handleRewindChat}
         onExecuteWorkflow={handleExecuteWorkflow}

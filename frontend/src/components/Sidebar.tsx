@@ -1,6 +1,8 @@
 import { useState } from "react";
 import {
   FolderGit2,
+  FolderOpen,
+  MessageSquarePlus,
   Plus,
   RefreshCw,
   ScanSearch,
@@ -18,8 +20,14 @@ interface SidebarProps {
   providerStatus: ProviderStatusResponse | null;
   onSelectProject: (id: number) => void;
   onIndexProject: (projectId: number) => Promise<void>;
-  onCreateProject: (name: string, rootPath: string, description: string) => Promise<void>;
-  onDeleteProject: (projectId: number) => Promise<void>;
+  onCreateProject: (
+    name: string,
+    rootPath: string,
+    description: string,
+    autoCreateFolder: boolean
+  ) => Promise<void>;
+  onCreateQuickChat: (title?: string) => Promise<void>;
+  onDeleteProject: (projectId: number, deleteManagedFiles: boolean) => Promise<void>;
   onToggleSetting: (patch: Partial<RouterSettings>) => Promise<void>;
   onRefresh: () => void;
 }
@@ -31,6 +39,7 @@ export function Sidebar({
   onSelectProject,
   onIndexProject,
   onCreateProject,
+  onCreateQuickChat,
   onDeleteProject,
   onToggleSetting,
   onRefresh,
@@ -40,10 +49,14 @@ export function Sidebar({
   const [newRoot, setNewRoot] = useState("");
   const [newDesc, setNewDesc] = useState("");
   const [busy, setBusy] = useState(false);
+  const [creatingChat, setCreatingChat] = useState(false);
   const [indexing, setIndexing] = useState(false);
 
-  const projects = workspace?.registered_projects || [];
-  const activeProject = projects.find((p) => p.id === selectedProjectId) || null;
+  const allItems = workspace?.registered_projects || [];
+  const projects = allItems.filter((p) => p.kind !== "quick_chat");
+  const quickChats = allItems.filter((p) => p.kind === "quick_chat");
+  const activeProject = allItems.find((p) => p.id === selectedProjectId) || null;
+
   const rt = providerStatus?.runtime_settings;
   const daily = providerStatus?.daily_usage;
   const providers = providerStatus?.providers || [];
@@ -52,21 +65,37 @@ export function Sidebar({
   const freeReady = providers.filter((p) => p.tier === "free" && p.configured).length;
 
   const openNewForm = () => {
-    setNewRoot(activeProject?.path || workspace?.workspace_root || "D:/Projects");
+    setNewRoot("");
     setShowNewForm((s) => !s);
   };
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newName.trim() || !newRoot.trim()) return;
+    if (!newName.trim()) return;
     setBusy(true);
     try {
-      await onCreateProject(newName.trim(), newRoot.trim(), newDesc.trim());
+      const hasPath = Boolean(newRoot.trim());
+      await onCreateProject(
+        newName.trim(),
+        newRoot.trim(),
+        newDesc.trim(),
+        !hasPath // auto-create isolated folder when root path is left blank!
+      );
       setNewName("");
+      setNewRoot("");
       setNewDesc("");
       setShowNewForm(false);
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleQuickChat = async () => {
+    setCreatingChat(true);
+    try {
+      await onCreateQuickChat();
+    } finally {
+      setCreatingChat(false);
     }
   };
 
@@ -82,10 +111,25 @@ export function Sidebar({
 
   const handleDelete = async (e: React.MouseEvent, p: Project) => {
     e.stopPropagation();
-    if (!window.confirm(`Delete project "${p.name}" from CRaSS? (Your local files on disk will NOT be touched.)`)) {
-      return;
+    const label = p.kind === "quick_chat" ? "quick chat" : "project";
+    if (p.is_managed_workspace) {
+      if (!window.confirm(`Delete ${label} "${p.name}"?`)) {
+        return;
+      }
+      const removeFiles = window.confirm(
+        `Also delete its auto-created output files on disk?\n(${p.path})\n\nClick OK to delete outputs, or Cancel to keep the files.`
+      );
+      await onDeleteProject(p.id, removeFiles);
+    } else {
+      if (
+        !window.confirm(
+          `Delete project "${p.name}" from CRaSS?\n(Your external code files at ${p.path} will NOT be touched.)`
+        )
+      ) {
+        return;
+      }
+      await onDeleteProject(p.id, false);
     }
-    await onDeleteProject(p.id);
   };
 
   return (
@@ -98,7 +142,7 @@ export function Sidebar({
           </div>
           <div>
             <h1 className="text-sm font-semibold text-white">CRaSS Office</h1>
-            <p className="text-[11px] text-slate-400">Multi-Repo Dev & Live Debug</p>
+            <p className="text-[11px] text-slate-400">Dynamic AI Orchestrator</p>
           </div>
         </div>
         <button
@@ -110,21 +154,29 @@ export function Sidebar({
         </button>
       </div>
 
-      {/* Projects List + Per-Project Root Creation & Deletion */}
-      <div className="flex-1 overflow-y-auto p-3">
-        <div className="mb-2 flex items-center justify-between">
-          <span className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
-            Projects ({projects.length})
-          </span>
-          <button
-            type="button"
-            onClick={openNewForm}
-            className="flex items-center gap-1 rounded-md bg-indigo-600/90 px-2 py-1 text-[11px] font-medium text-white hover:bg-indigo-500"
-          >
-            <Plus className="h-3 w-3" /> New Project
-          </button>
-        </div>
+      {/* Quick Action Bar: New Quick Chat + New Project */}
+      <div className="grid grid-cols-2 gap-1.5 border-b border-slate-800/80 p-3 pb-2.5">
+        <button
+          type="button"
+          disabled={creatingChat}
+          onClick={() => void handleQuickChat()}
+          className="flex items-center justify-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-600/20 px-2.5 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-600/35 disabled:opacity-50"
+          title="Zero-setup chat for image gen, video, brainstorming, or quick scripts"
+        >
+          <MessageSquarePlus className="h-3.5 w-3.5" />
+          {creatingChat ? "Creating..." : "New Chat"}
+        </button>
+        <button
+          type="button"
+          onClick={openNewForm}
+          className="flex items-center justify-center gap-1.5 rounded-lg bg-indigo-600/90 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-500"
+        >
+          <Plus className="h-3.5 w-3.5" /> New Project
+        </button>
+      </div>
 
+      {/* Projects & Quick Chats List */}
+      <div className="flex-1 overflow-y-auto p-3">
         {showNewForm && (
           <form
             onSubmit={handleCreate}
@@ -133,16 +185,15 @@ export function Sidebar({
             <input
               value={newName}
               onChange={(e) => setNewName(e.target.value)}
-              placeholder="Project name (e.g. Recordroom, Membership)"
+              placeholder="Project name (e.g. Promo Video, Fused App)"
               className="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
               required
             />
             <input
               value={newRoot}
               onChange={(e) => setNewRoot(e.target.value)}
-              placeholder="Root folder path (e.g. D:/Projects/MyApp)"
+              placeholder="Root folder (OPTIONAL - leave blank for auto folder)"
               className="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-xs text-slate-200 focus:border-indigo-500 focus:outline-none"
-              required
             />
             <input
               value={newDesc}
@@ -151,7 +202,8 @@ export function Sidebar({
               className="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-xs text-slate-200 focus:border-indigo-500 focus:outline-none"
             />
             <p className="text-[10px] text-slate-400">
-              Auto-scans and caches context for this root (all repos inside). Never runs git init.
+              Leave root folder blank for image/video/audio/research projects (auto-creates
+              isolated output storage). Enter a path for existing codebases. Never runs git init.
             </p>
             <div className="flex justify-end gap-1.5">
               <button
@@ -166,12 +218,64 @@ export function Sidebar({
                 disabled={busy}
                 className="rounded bg-indigo-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
               >
-                {busy ? "Scanning..." : "Create"}
+                {busy ? "Creating..." : "Create"}
               </button>
             </div>
           </form>
         )}
 
+        {/* Quick Chats Section */}
+        {quickChats.length > 0 && (
+          <div className="mb-3">
+            <span className="mb-1.5 block text-[10.5px] font-medium uppercase tracking-wider text-emerald-400/90">
+              Quick Chats ({quickChats.length})
+            </span>
+            <div className="space-y-1">
+              {quickChats.map((c) => {
+                const active = c.id === selectedProjectId;
+                return (
+                  <div
+                    key={c.id}
+                    onClick={() => onSelectProject(c.id)}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") onSelectProject(c.id);
+                    }}
+                    className={`group flex w-full cursor-pointer items-center justify-between rounded-lg px-2.5 py-1.5 text-left transition ${
+                      active
+                        ? "bg-emerald-600/20 text-white ring-1 ring-emerald-500/50"
+                        : "text-slate-300 hover:bg-slate-800/70"
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5 truncate text-xs font-medium">
+                        <MessageSquarePlus className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                        <span className="truncate">{c.name}</span>
+                      </div>
+                      <div className="mt-0.5 truncate text-[10px] text-slate-400">
+                        Auto scratch storage
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      title={`Delete ${c.name}`}
+                      onClick={(e) => void handleDelete(e, c)}
+                      className="ml-1.5 shrink-0 rounded p-1 text-slate-500 transition hover:bg-rose-500/20 hover:text-rose-300"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Projects Section */}
+        <span className="mb-1.5 block text-[10.5px] font-medium uppercase tracking-wider text-slate-400">
+          Projects ({projects.length})
+        </span>
         <div className="space-y-1">
           {projects.map((p: Project) => {
             const active = p.id === selectedProjectId;
@@ -194,6 +298,8 @@ export function Sidebar({
                   <div className="flex items-center gap-1.5 truncate text-xs font-medium">
                     {p.is_default ? (
                       <Star className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                    ) : p.is_managed_workspace ? (
+                      <FolderOpen className="h-3.5 w-3.5 shrink-0 text-sky-400" />
                     ) : (
                       <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
                     )}
@@ -202,7 +308,9 @@ export function Sidebar({
                   <div className="mt-0.5 truncate text-[10px] text-slate-400">
                     {p.is_default
                       ? "All projects master context"
-                      : p.description || p.path}
+                      : p.is_managed_workspace
+                        ? p.description || "Auto-managed output folder"
+                        : p.description || p.path}
                   </div>
                 </div>
 
@@ -211,7 +319,7 @@ export function Sidebar({
                     type="button"
                     title={`Delete ${p.name}`}
                     onClick={(e) => void handleDelete(e, p)}
-                    className="ml-1.5 shrink-0 rounded p-1 text-slate-500 opacity-0 transition hover:bg-rose-500/20 hover:text-rose-300 group-hover:opacity-100"
+                    className="ml-1.5 shrink-0 rounded p-1 text-slate-500 transition hover:bg-rose-500/20 hover:text-rose-300"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </button>
@@ -221,8 +329,8 @@ export function Sidebar({
           })}
         </div>
 
-        {/* Active Project Context Refresh Button */}
-        {activeProject && (
+        {/* Active Project Context Refresh Button (only for codebases) */}
+        {activeProject && !activeProject.is_managed_workspace && (
           <div className="mt-4 rounded-lg border border-slate-800 bg-slate-950/70 p-2.5">
             <p className="truncate text-[10px] text-slate-400" title={activeProject.path}>
               Root: <span className="text-slate-200">{activeProject.path}</span>

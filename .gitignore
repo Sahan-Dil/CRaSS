@@ -3,9 +3,10 @@
 .env.local
 .env.*.local
 
-# Persistent local runtime data (SQLite DB, generated workspace knowledge, logs, temp worktrees)
+# Persistent local runtime data (SQLite DB, generated workspace knowledge, logs, temp worktrees, auto-managed chat/media workspaces)
 data/
 knowledge/
+workspaces/
 logs/
 *.db
 *.db-shm
