@@ -25,10 +25,16 @@ def _run_git(repo_path: Path, args: list[str]) -> str:
 
 
 def is_git_repo(repo_path: Path) -> bool:
+    """
+    Returns True ONLY if `repo_path` itself is a Git repository root (or Git worktree root,
+    which has a `.git` file). Never climbs up into a parent Git repository like CRaSS!
+    """
     try:
-        out = _run_git(repo_path, ["rev-parse", "--is-inside-work-tree"])
-        return out.lower() == "true"
-    except WorktreeError:
+        resolved = repo_path.resolve()
+        if not resolved.exists() or not resolved.is_dir():
+            return False
+        return (resolved / ".git").exists()
+    except Exception:
         return False
 
 

@@ -92,27 +92,37 @@ def capture_multi_repo_baseline(workspace_root: Path) -> dict[str, Any]:
             "dirty_files": dirty_files,
         }
 
-    # For non-git workspaces (e.g. video editing / creative / new folder), snapshot shallow file manifest
+    # Always track non-git workspace files (and common gitignored output folders inside git repos)
+    # so generated images/videos/audio are ALWAYS previewed inline and permanently deleted on Undo!
     non_git_files: dict[str, dict[str, Any]] = {}
-    if not repos and root.exists() and root.is_dir():
+    if root.exists() and root.is_dir():
+        scan_roots: list[Path] = []
+        if not repos:
+            scan_roots.append(root)
+        else:
+            for folder_name in ("outputs", "generated", "renders", "media"):
+                cand = root / folder_name
+                if cand.exists() and cand.is_dir():
+                    scan_roots.append(cand)
         count = 0
-        for item in root.rglob("*"):
-            if count >= 400:
-                break
-            if any(p in IGNORED_PARTS for p in item.parts):
-                continue
-            if item.is_file():
-                count += 1
-                rel = str(item.relative_to(root)).replace("\\", "/")
-                size = item.stat().st_size
-                mtime = item.stat().st_mtime
-                content = None
-                if size <= MAX_SNAPSHOT_BYTES:
-                    try:
-                        content = item.read_text(encoding="utf-8", errors="replace")
-                    except Exception:
-                        content = None
-                non_git_files[rel] = {"mtime": mtime, "size": size, "content": content}
+        for sroot in scan_roots:
+            for item in sroot.rglob("*"):
+                if count >= 2000:
+                    break
+                if any(p in IGNORED_PARTS for p in item.parts):
+                    continue
+                if item.is_file():
+                    count += 1
+                    rel = str(item.relative_to(root)).replace("\\", "/")
+                    size = item.stat().st_size
+                    mtime = item.stat().st_mtime
+                    content = None
+                    if size <= MAX_SNAPSHOT_BYTES:
+                        try:
+                            content = item.read_text(encoding="utf-8", errors="replace")
+                        except Exception:
+                            content = None
+                    non_git_files[rel] = {"mtime": mtime, "size": size, "content": content}
 
     return {
         "root": str(root),
@@ -203,12 +213,21 @@ def record_diff_snapshots_from_baseline(
                             original_content=head_content,
                         )
                     touched.append(ws_rel)
-    else:
-        prev_files: dict[str, dict[str, Any]] = baseline.get("non_git_files") or {}
-        if root.exists() and root.is_dir():
-            count = 0
-            for item in root.rglob("*"):
-                if count >= 400:
+    # Also detect newly created/modified files in non-git workspaces OR gitignored media output folders
+    prev_files: dict[str, dict[str, Any]] = baseline.get("non_git_files") or {}
+    if root.exists() and root.is_dir():
+        scan_roots_after: list[Path] = []
+        if not repos_map:
+            scan_roots_after.append(root)
+        else:
+            for folder_name in ("outputs", "generated", "renders", "media"):
+                cand = root / folder_name
+                if cand.exists() and cand.is_dir():
+                    scan_roots_after.append(cand)
+        count = 0
+        for sroot in scan_roots_after:
+            for item in sroot.rglob("*"):
+                if count >= 2000:
                     break
                 if any(p in IGNORED_PARTS for p in item.parts):
                     continue
@@ -323,22 +342,32 @@ def rollback_task_changes(
     deleted: list[str] = []
     repos_affected: set[str] = set()
 
+    project = db.get_project(task["project_id"])
+    ws_root = Path(project["path"]).resolve() if project else None
+
     for snap in pending:
         target = Path(snap["abs_path"])
         repo_name = snap["repo_name"]
         repos_affected.add(repo_name)
         if snap["existed_before"]:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(snap["original_content"] or "", encoding="utf-8")
-            restored.append(snap["rel_path"])
+            if snap["original_content"] is not None:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(snap["original_content"], encoding="utf-8")
+                restored.append(snap["rel_path"])
         else:
             if target.exists() and target.is_file():
                 target.unlink()
                 deleted.append(snap["rel_path"])
+                # Remove empty parent folders up to (never including) the workspace root
                 try:
-                    parent = target.parent
-                    if parent.exists() and parent.is_dir() and not any(parent.iterdir()):
+                    parent = target.parent.resolve()
+                    while parent.exists() and parent.is_dir():
+                        if ws_root and parent == ws_root:
+                            break
+                        if any(parent.iterdir()):
+                            break
                         parent.rmdir()
+                        parent = parent.parent.resolve()
                 except Exception:
                     pass
 

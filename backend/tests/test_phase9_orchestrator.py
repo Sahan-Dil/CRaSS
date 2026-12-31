@@ -603,4 +603,124 @@ def test_uploads_file_browser_rename_stop_and_models_api(tmp_path: Path, monkeyp
     assert "claude_models" in models_res.json()
 
 
+def test_quick_chat_nested_inside_parent_git_repo_previews_and_deletes_images_on_undo(
+    tmp_path: Path, monkeypatch
+):
+    from app.engine.worktree import is_git_repo
+
+    # Simulate CRaSS itself: a parent Git repo with `workspaces/` in .gitignore and dirty parent code!
+    parent_repo = tmp_path / "parent_crass_repo"
+    _init_git_repo(
+        parent_repo,
+        {".gitignore": "workspaces/\n", "backend/app.py": "v = 1\n"},
+    )
+    # Dirty parent repo file that must NEVER leak into Quick Chat!
+    (parent_repo / "backend/app.py").write_text("v = 2\n", encoding="utf-8")
+
+    managed_root = parent_repo / "workspaces"
+    db_file = tmp_path / "nested_test.db"
+    cfg = Settings(
+        _env_file=None,
+        database_path=str(db_file),
+        projects_root=str(tmp_path / "ws"),
+        knowledge_dir=str(tmp_path / "knowledge"),
+        skills_dir=str(tmp_path / "skills"),
+        workspaces_dir=str(managed_root),
+        enable_google_one_pro=False,
+        enable_claude_code_pro=False,
+        gemini_api_key="test-key",
+    )
+    (tmp_path / "skills").mkdir(parents=True, exist_ok=True)
+    test_db = OfficeDB(db_file)
+    test_router = MultiProviderRouter(test_db, cfg)
+    monkeypatch.setattr(main_mod, "settings", cfg)
+    monkeypatch.setattr(main_mod, "db", test_db)
+    monkeypatch.setattr(main_mod, "router_instance", test_router)
+    client = TestClient(main_mod.app)
+
+    # Create Quick Chat inside parent_repo/workspaces/...
+    qc = client.post("/api/chats/new", json={"title": "Apsara Art"}).json()
+    qc_dir = Path(qc["path"])
+    assert qc_dir.exists()
+    # CRITICAL: Nested managed folder must NEVER be mistaken for parent Git repo!
+    assert is_git_repo(qc_dir) is False
+
+    # User sends prompt -> creates workflow -> executes and generates 2 PNG images in outputs/
+    user_msg = test_db.add_chat_message(
+        qc["id"], "user", "generate sigiri apsara 2050 art", role="human", mode="plan_workflow"
+    )
+    wf = test_db.create_workflow(
+        project_id=qc["id"],
+        chat_message_id=user_msg["id"],
+        title="Apsara Art Gen",
+        goal="generate sigiri apsara 2050 art",
+        domain="photo_editing",
+        engine="agy",
+        stages=[
+            {
+                "id": "gen",
+                "name": "Generate Art",
+                "role_title": "AI Artist",
+                "description": "Generate 2 renders",
+                "model_tier": "medium",
+                "status": "pending",
+                "duration_sec": 0.0,
+                "output_preview": "",
+            }
+        ],
+        git_plan={"enabled": False},
+    )
+
+    async def fake_art_agent(**kwargs):
+        out_dir = Path(kwargs["workspace_root"]) / "outputs"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "apsara_main.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"A" * 5000)
+        (out_dir / "apsara_alt.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"B" * 5000)
+        return {
+            "engine": "agy",
+            "provider": "antigravity_pro",
+            "model": "gemini-4-neon-medium",
+            "tier": "flagship",
+            "content": "Generated outputs/apsara_main.png and outputs/apsara_alt.png",
+            "session_id": "conv-art-1",
+            "tool_trace": [],
+            "prompt_tokens": 100,
+            "completion_tokens": 40,
+            "total_tokens": 140,
+            "duration_sec": 1.5,
+        }
+
+    with (
+        patch("app.engine.workflow_engine.select_active_pro_engine", return_value="agy"),
+        patch("app.engine.workflow_engine.run_native_pro_agent", side_effect=fake_art_agent),
+    ):
+        exec_res = client.post(
+            f"/api/workflows/{wf['id']}/execute",
+            json={"create_branch": False, "auto_update_skills": False},
+        )
+    assert exec_res.status_code == 200, exec_res.text
+    data = exec_res.json()
+
+    # 1. Written files must ONLY be the generated images (ZERO parent repo backend/app.py leak!)
+    assert sorted(data["written_files"]) == ["outputs/apsara_alt.png", "outputs/apsara_main.png"]
+
+    # 2. Both images must be attached to assistant_message.metadata.media_files for inline chat display!
+    media_rels = sorted(m["rel_path"] for m in data["assistant_message"]["metadata"]["media_files"])
+    assert media_rels == ["outputs/apsara_alt.png", "outputs/apsara_main.png"]
+    assert (qc_dir / "outputs" / "apsara_main.png").exists()
+    assert (qc_dir / "outputs" / "apsara_alt.png").exists()
+
+    # 3. Undo & Rewind MUST permanently delete BOTH generated images & empty outputs/ folder!
+    rw = client.post(f"/api/projects/{qc['id']}/chat/{user_msg['id']}/rewind")
+    assert rw.status_code == 200, rw.text
+    rw_body = rw.json()
+    assert sorted(rw_body["deleted_files"]) == ["outputs/apsara_alt.png", "outputs/apsara_main.png"]
+    assert not (qc_dir / "outputs" / "apsara_main.png").exists()
+    assert not (qc_dir / "outputs" / "apsara_alt.png").exists()
+    assert not (qc_dir / "outputs").exists()
+    # And parent repo dirty file is still completely untouched!
+    assert (parent_repo / "backend/app.py").read_text(encoding="utf-8") == "v = 2\n"
+
+
+
 

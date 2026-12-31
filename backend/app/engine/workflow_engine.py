@@ -746,20 +746,26 @@ async def execute_dynamic_workflow(
                 media_candidates.append(str(p.relative_to(workspace_root)).replace("\\", "/"))
     media_files = extract_media_entries(workspace_root, media_candidates)
 
+    branch_line = (
+        f"Branch: {git_plan.get('feature_branch')}\n"
+        if git_plan.get("enabled") and git_plan.get("feature_branch")
+        else ""
+    )
+
     bot_msg = db.add_chat_message(
         project_id=project["id"],
         sender="assistant",
         role="orchestrator",
         mode="plan_workflow",
         content=(
-            f"Workflow #{workflow_id} Completed ({wf['domain']} via {active_engine})\n"
-            f"Time Tracked: {total_sec}s | Tokens: {total_tokens}\n"
-            f"Branch: {git_plan.get('feature_branch') or 'workspace'}\n"
-            + (f"GitHub Card: {github_card['issue_url']}\n" if github_card.get("issue_url") else "")
-            + f"Files touched (uncommitted): {', '.join(written_files[:12]) or 'none'}\n"
-            + f"Skills updated: {', '.join(updated_skills) or 'none'}\n\n"
+            f"### Workflow #{workflow_id} Completed ({wf['domain']} via {active_engine})\n"
+            f"- **Time Tracked:** {total_sec}s | **Tokens:** {total_tokens}\n"
+            + (f"- **{branch_line.strip()}**\n" if branch_line else "")
+            + (f"- **GitHub Card:** {github_card['issue_url']}\n" if github_card.get("issue_url") else "")
+            + f"- **Files created/modified:** {', '.join(f'`{f}`' for f in written_files[:12]) or 'none'}\n"
+            + f"- **Skills updated:** {', '.join(updated_skills) or 'none'}\n\n"
             + "\n\n".join(
-                f"[{s['name']} - {s['role_title']}] ({s.get('duration_sec', 0)}s)\n{s.get('output_preview', '')[:450]}"
+                f"#### {s['name']} ({s['role_title']}, {s.get('duration_sec', 0)}s)\n{s.get('output_preview', '')[:900]}"
                 for s in stages
             )
         ).replace("\u2014", "-"),
