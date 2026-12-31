@@ -127,7 +127,7 @@ async def _run_agentic_tool_chat(
       and subagents with live WebSocket streaming!
     - When both Pro toggles are OFF: runs CRaSS's Free API tool-use loop.
     """
-    pro_engine = select_active_pro_engine(router)
+    pro_engine = None if (model_override and model_override.startswith("provider:")) else select_active_pro_engine(router)
     if pro_engine in ("agy", "claude"):
         proj_skills = load_project_skills_context(cfg, project)
         shared_skills = load_context_skills(cfg.resolved_skills_dir(), project["primary_stack"])
@@ -259,6 +259,7 @@ async def _run_agentic_tool_chat(
             max_tokens=1600,
             project_id=project["id"],
             require_private=require_private,
+            preferred_provider=model_override if (model_override and model_override.startswith("provider:")) else None,
         )
         last_resp = resp
         parsed = _extract_json(resp["content"])

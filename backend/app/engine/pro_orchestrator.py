@@ -98,13 +98,32 @@ def cancel_active_runs(project_id: int) -> dict[str, Any]:
     return {"project_id": project_id, "cancelled": True, "killed_processes": killed}
 
 
-def get_live_models_and_quota(cfg: Settings) -> dict[str, Any]:
-    """Returns live `agy models`, `agy usage` quota summary, and `claude` model choices."""
+def get_live_models_and_quota(
+    cfg: Settings, router: Optional[MultiProviderRouter] = None
+) -> dict[str, Any]:
+    """
+    Dynamically returns ONLY the models & quota matching the currently ENABLED toggles
+    (Google One Pro, Claude Code Pro, and configured Free/Local pool providers).
+    """
+    rt = (
+        router.get_runtime_settings()
+        if router is not None
+        else {
+            "enable_google_one_pro": cfg.enable_google_one_pro,
+            "enable_claude_code_pro": cfg.enable_claude_code_pro,
+            "prefer_free_tier": cfg.prefer_free_tier,
+        }
+    )
+    agy_enabled = bool(rt.get("enable_google_one_pro"))
+    claude_enabled = bool(rt.get("enable_claude_code_pro"))
+    free_enabled = bool(rt.get("prefer_free_tier", True))
+
     agy_cli = _find_cli_binary(cfg.agy_cli)
     claude_cli = _find_cli_binary(cfg.claude_code_cli)
-    agy_models = discover_agy_models(agy_cli) if agy_cli else []
+
+    agy_models = discover_agy_models(agy_cli) if (agy_enabled and agy_cli) else []
     quota_raw = ""
-    if agy_cli:
+    if agy_enabled and agy_cli:
         try:
             proc = subprocess.run(
                 [agy_cli, "usage"],
@@ -117,12 +136,47 @@ def get_live_models_and_quota(cfg: Settings) -> dict[str, Any]:
             quota_raw = (proc.stdout or proc.stderr or "").replace("\u2014", "-").strip()[:1200]
         except Exception:
             quota_raw = ""
+
+    claude_models = ["opus", "sonnet", "haiku"] if (claude_enabled and claude_cli) else []
+
+    free_models: list[dict[str, str]] = []
+    if router is not None:
+        for spec in router.catalog().values():
+            if spec.tier in ("free", "local") and spec.is_configured():
+                if spec.tier == "free" and not free_enabled:
+                    continue
+                free_models.append(
+                    {
+                        "id": f"provider:{spec.id}",
+                        "provider_id": spec.id,
+                        "display_name": spec.display_name,
+                        "model": spec.model,
+                        "tier": spec.tier,
+                    }
+                )
+
+    if claude_enabled and claude_cli and agy_enabled and agy_cli:
+        active_label = "Pro Hybrid (Claude + Antigravity)"
+    elif claude_enabled and claude_cli:
+        active_label = "Claude Code Pro"
+    elif agy_enabled and agy_cli:
+        active_label = "Google One Pro (Antigravity)"
+    elif free_models:
+        active_label = f"Free Pool ($0 - {len(free_models)} ready)"
+    else:
+        active_label = "No Active Provider"
+
     return {
         "agy_installed": agy_cli is not None,
+        "agy_enabled": agy_enabled and agy_cli is not None,
         "agy_models": agy_models,
         "agy_quota": quota_raw,
         "claude_installed": claude_cli is not None,
-        "claude_models": ["opus", "sonnet", "haiku"],
+        "claude_enabled": claude_enabled and claude_cli is not None,
+        "claude_models": claude_models,
+        "prefer_free_tier": free_enabled,
+        "free_models": free_models,
+        "active_mode_label": active_label,
     }
 
 

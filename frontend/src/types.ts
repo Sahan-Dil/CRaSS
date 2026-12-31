@@ -46,12 +46,25 @@ export interface ProjectFileEntry {
   modified_ts: number;
 }
 
+export interface FreeModelOption {
+  id: string;
+  provider_id: string;
+  display_name: string;
+  model: string;
+  tier: string;
+}
+
 export interface ProModelsInfo {
   agy_installed: boolean;
+  agy_enabled: boolean;
   agy_models: string[];
   agy_quota: string;
   claude_installed: boolean;
+  claude_enabled: boolean;
   claude_models: string[];
+  prefer_free_tier: boolean;
+  free_models: FreeModelOption[];
+  active_mode_label: string;
 }
 
 export interface WorkspaceDir {

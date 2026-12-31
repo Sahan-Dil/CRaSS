@@ -597,10 +597,19 @@ def test_uploads_file_browser_rename_stop_and_models_api(tmp_path: Path, monkeyp
     assert stop_res.status_code == 200
     assert stop_res.json()["cancelled"] is True
 
-    # 6. Live Pro Models & Quota endpoint
+    # 6. Live Pro/Free Models & Quota endpoint dynamically respects toggles!
     models_res = client.get("/api/pro/models")
     assert models_res.status_code == 200
-    assert "claude_models" in models_res.json()
+    mdata = models_res.json()
+    # Both Pro toggles are OFF in test fixture -> agy/claude models & quota MUST be hidden, Free pool shown!
+    assert mdata["agy_enabled"] is False
+    assert mdata["agy_models"] == []
+    assert mdata["agy_quota"] == ""
+    assert mdata["claude_enabled"] is False
+    assert mdata["claude_models"] == []
+    free_ids = {f["provider_id"] for f in mdata["free_models"]}
+    assert "gemini_strong" in free_ids
+    assert "Free Pool" in mdata["active_mode_label"]
 
 
 def test_quick_chat_nested_inside_parent_git_repo_previews_and_deletes_images_on_undo(

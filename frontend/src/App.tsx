@@ -244,8 +244,9 @@ export function App() {
   const handleToggleSetting = async (patch: Partial<RouterSettings>) => {
     try {
       await api.updateRouterSettings(patch);
-      const prov = await api.getProviders();
+      const [prov, models] = await Promise.all([api.getProviders(), api.getProModels()]);
       setProviderStatus(prov);
+      setProModels(models);
     } catch (err) {
       notify(String(err), true);
     }

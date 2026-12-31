@@ -690,6 +690,7 @@ class MultiProviderRouter:
         project_id: Optional[int] = None,
         task_id: Optional[int] = None,
         require_private: bool = False,
+        preferred_provider: Optional[str] = None,
     ) -> dict[str, Any]:
         role_val = role.value if isinstance(role, AgentRole) else str(role)
         rt = self.get_runtime_settings()
@@ -704,6 +705,11 @@ class MultiProviderRouter:
                 task_cloud_exhausted = True
 
         chain = self.get_role_chain(role_val, require_private=require_private)
+        if preferred_provider:
+            pid = preferred_provider.removeprefix("provider:").strip()
+            cat = self.catalog()
+            if pid in cat and not (require_private and not cat[pid].is_private):
+                chain = [cat[pid]] + [s for s in chain if s.id != pid]
         attempts: list[dict[str, Any]] = []
 
         for spec in chain:

@@ -146,6 +146,23 @@ export function ChatPanel({
     setAttachments([]);
   }, [project?.id]);
 
+  // Dynamically reset modelOverride & close Quota popover whenever Pro/Free toggles change!
+  useEffect(() => {
+    if (!proModels) return;
+    if (!proModels.agy_enabled) {
+      setShowQuota(false);
+    }
+    if (!modelOverride) return;
+    const validIds = new Set<string>([
+      ...(proModels.agy_enabled ? proModels.agy_models : []),
+      ...(proModels.claude_enabled ? proModels.claude_models : []),
+      ...(proModels.free_models || []).map((f) => f.id),
+    ]);
+    if (!validIds.has(modelOverride)) {
+      setModelOverride("");
+    }
+  }, [proModels, modelOverride]);
+
   const uploadFiles = async (fileList: File[]) => {
     if (!project || fileList.length === 0) return;
     setUploading(true);
@@ -764,8 +781,8 @@ export function ChatPanel({
           </div>
         )}
 
-        {/* Quota Popover */}
-        {showQuota && proModels?.agy_quota && (
+        {/* Quota Popover (only when Google One Pro is ON) */}
+        {showQuota && proModels?.agy_enabled && proModels?.agy_quota && (
           <div className="mb-2 rounded-xl border border-sky-500/40 bg-slate-950 p-2.5 text-[11px]">
             <div className="mb-1 flex items-center justify-between">
               <span className="font-semibold text-sky-300">Live Antigravity Quota Usage</span>
@@ -813,28 +830,46 @@ export function ChatPanel({
           </div>
 
           <div className="flex items-center gap-2">
-            {/* Live Model Picker */}
+            {/* Live Model Picker dynamically synced with active Pro / Free toggles */}
             <select
               value={modelOverride}
               onChange={(e) => setModelOverride(e.target.value)}
-              title="Choose specific Pro model or leave on Auto Tier Routing"
-              className="max-w-[170px] rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] text-slate-200 focus:border-indigo-500 focus:outline-none"
+              title={`Active mode: ${proModels?.active_mode_label || "Auto"}`}
+              className="max-w-[210px] rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] text-slate-200 focus:border-indigo-500 focus:outline-none"
             >
-              <option value="">Auto Model Routing</option>
-              {(proModels?.agy_models || []).map((m) => (
-                <option key={`agy-${m}`} value={m}>
-                  agy: {m}
-                </option>
-              ))}
-              {proModels?.claude_installed &&
-                proModels.claude_models.map((m) => (
-                  <option key={`cl-${m}`} value={m}>
-                    claude: {m}
-                  </option>
-                ))}
+              <option value="">
+                Auto ({proModels?.active_mode_label || "Routing"})
+              </option>
+              {proModels?.agy_enabled && proModels.agy_models.length > 0 && (
+                <optgroup label="Google One Pro (Antigravity)">
+                  {proModels.agy_models.map((m) => (
+                    <option key={`agy-${m}`} value={m}>
+                      agy: {m}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              {proModels?.claude_enabled && proModels.claude_models.length > 0 && (
+                <optgroup label="Claude Code Pro">
+                  {proModels.claude_models.map((m) => (
+                    <option key={`cl-${m}`} value={m}>
+                      claude: {m}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              {(proModels?.free_models || []).length > 0 && (
+                <optgroup label="Free / Local Pool ($0)">
+                  {(proModels?.free_models || []).map((f) => (
+                    <option key={f.id} value={f.id}>
+                      free: {f.model}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
             </select>
 
-            {proModels?.agy_quota && (
+            {proModels?.agy_enabled && proModels?.agy_quota && (
               <button
                 type="button"
                 onClick={() => setShowQuota((s) => !s)}

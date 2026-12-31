@@ -924,8 +924,8 @@ async def delete_project_artifact_file(project_id: int, file_path: str) -> dict[
 
 @app.get("/api/pro/models")
 async def api_pro_models_and_quota() -> dict[str, Any]:
-    """Returns live discovered Antigravity/Claude models & real `agy usage` quota."""
-    return get_live_models_and_quota(settings)
+    """Returns live models & quota dynamically filtered by the currently active Pro/Free toggles."""
+    return get_live_models_and_quota(settings, get_router())
 
 
 # ------------------------------------------------------------------------------
