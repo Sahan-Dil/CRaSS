@@ -3,9 +3,11 @@ import {
   FolderGit2,
   FolderOpen,
   MessageSquarePlus,
+  Pencil,
   Plus,
   RefreshCw,
   ScanSearch,
+  Search,
   ShieldCheck,
   Sparkles,
   Star,
@@ -27,6 +29,7 @@ interface SidebarProps {
     autoCreateFolder: boolean
   ) => Promise<void>;
   onCreateQuickChat: (title?: string) => Promise<void>;
+  onRenameProject: (projectId: number, newName: string) => Promise<void>;
   onDeleteProject: (projectId: number, deleteManagedFiles: boolean) => Promise<void>;
   onToggleSetting: (patch: Partial<RouterSettings>) => Promise<void>;
   onRefresh: () => void;
@@ -40,6 +43,7 @@ export function Sidebar({
   onIndexProject,
   onCreateProject,
   onCreateQuickChat,
+  onRenameProject,
   onDeleteProject,
   onToggleSetting,
   onRefresh,
@@ -51,10 +55,14 @@ export function Sidebar({
   const [busy, setBusy] = useState(false);
   const [creatingChat, setCreatingChat] = useState(false);
   const [indexing, setIndexing] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
 
   const allItems = workspace?.registered_projects || [];
-  const projects = allItems.filter((p) => p.kind !== "quick_chat");
-  const quickChats = allItems.filter((p) => p.kind === "quick_chat");
+  const filteredItems = allItems.filter((p) =>
+    p.name.toLowerCase().includes(searchQuery.trim().toLowerCase())
+  );
+  const projects = filteredItems.filter((p) => p.kind !== "quick_chat");
+  const quickChats = filteredItems.filter((p) => p.kind === "quick_chat");
   const activeProject = allItems.find((p) => p.id === selectedProjectId) || null;
 
   const rt = providerStatus?.runtime_settings;
@@ -107,6 +115,13 @@ export function Sidebar({
     } finally {
       setIndexing(false);
     }
+  };
+
+  const handleRename = async (e: React.MouseEvent, p: Project) => {
+    e.stopPropagation();
+    const updated = window.prompt("Rename:", p.name);
+    if (!updated?.trim() || updated.trim() === p.name) return;
+    await onRenameProject(p.id, updated.trim());
   };
 
   const handleDelete = async (e: React.MouseEvent, p: Project) => {
@@ -177,6 +192,17 @@ export function Sidebar({
 
       {/* Projects & Quick Chats List */}
       <div className="flex-1 overflow-y-auto p-3">
+        {allItems.length > 3 && (
+          <div className="relative mb-2.5">
+            <Search className="pointer-events-none absolute left-2 top-2 h-3.5 w-3.5 text-slate-500" />
+            <input
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search chats & projects..."
+              className="w-full rounded-lg border border-slate-800 bg-slate-950 py-1.5 pl-7 pr-2 text-[11px] text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
+            />
+          </div>
+        )}
         {showNewForm && (
           <form
             onSubmit={handleCreate}
@@ -257,14 +283,24 @@ export function Sidebar({
                         Auto scratch storage
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      title={`Delete ${c.name}`}
-                      onClick={(e) => void handleDelete(e, c)}
-                      className="ml-1.5 shrink-0 rounded p-1 text-slate-500 transition hover:bg-rose-500/20 hover:text-rose-300"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+                    <div className="ml-1 flex shrink-0 items-center gap-0.5">
+                      <button
+                        type="button"
+                        title={`Rename ${c.name}`}
+                        onClick={(e) => void handleRename(e, c)}
+                        className="rounded p-1 text-slate-500 transition hover:bg-slate-800 hover:text-indigo-300"
+                      >
+                        <Pencil className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        title={`Delete ${c.name}`}
+                        onClick={(e) => void handleDelete(e, c)}
+                        className="rounded p-1 text-slate-500 transition hover:bg-rose-500/20 hover:text-rose-300"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
                   </div>
                 );
               })}
@@ -315,14 +351,24 @@ export function Sidebar({
                 </div>
 
                 {!p.is_default && (
-                  <button
-                    type="button"
-                    title={`Delete ${p.name}`}
-                    onClick={(e) => void handleDelete(e, p)}
-                    className="ml-1.5 shrink-0 rounded p-1 text-slate-500 transition hover:bg-rose-500/20 hover:text-rose-300"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
+                  <div className="ml-1 flex shrink-0 items-center gap-0.5">
+                    <button
+                      type="button"
+                      title={`Rename ${p.name}`}
+                      onClick={(e) => void handleRename(e, p)}
+                      className="rounded p-1 text-slate-500 transition hover:bg-slate-800 hover:text-indigo-300"
+                    >
+                      <Pencil className="h-3 w-3" />
+                    </button>
+                    <button
+                      type="button"
+                      title={`Delete ${p.name}`}
+                      onClick={(e) => void handleDelete(e, p)}
+                      className="rounded p-1 text-slate-500 transition hover:bg-rose-500/20 hover:text-rose-300"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 )}
               </div>
             );

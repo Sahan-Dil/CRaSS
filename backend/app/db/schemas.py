@@ -203,6 +203,10 @@ class QuickChatCreateRequest(BaseModel):
     description: str = ""
 
 
+class ProjectRenameRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=80)
+
+
 class SkillAppendRequest(BaseModel):
     title: str = Field(..., min_length=2, max_length=120)
     lesson: str = Field(..., min_length=4, max_length=1000)
@@ -216,6 +220,8 @@ class ProjectChatRequest(BaseModel):
     mode: Literal["chat", "debug", "assign_task", "plan_workflow"] = "chat"
     raw_logs: str = ""
     require_private: bool = False
+    attachments: list[dict[str, Any]] = Field(default_factory=list)
+    model_override: Optional[str] = None
 
 
 class WorkflowPlanRequest(BaseModel):

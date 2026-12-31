@@ -585,6 +585,19 @@ class OfficeDB:
             cur = conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
             return cur.rowcount > 0
 
+    def rename_project(self, project_id: int, new_name: str) -> Optional[dict[str, Any]]:
+        clean = new_name.replace("\u2014", "-").strip()
+        if not clean:
+            return self.get_project(project_id)
+        now = utc_now()
+        with self.connect() as conn:
+            conn.execute(
+                "UPDATE projects SET name = ?, updated_at = ? WHERE id = ?",
+                (clean, now, project_id),
+            )
+            row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+            return self._row_to_project(row) if row else None
+
     # ---- Tasks ----
 
     @staticmethod

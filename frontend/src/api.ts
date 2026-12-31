@@ -6,12 +6,15 @@ import type {
   GitHubPRItem,
   GitRepoInfo,
   PRReviewResult,
+  ProModelsInfo,
   Project,
+  ProjectFileEntry,
   ProviderStatusResponse,
   RewindResult,
   RouterSettings,
   SkillSummary,
   TaskItem,
+  UploadedAttachment,
   WorkflowItem,
   WorkspaceState,
 } from "./types";
@@ -83,6 +86,49 @@ export const api = {
     req<{ opened: boolean; path: string }>(`/api/projects/${projectId}/open-folder`, {
       method: "POST",
     }),
+  renameProject: (projectId: number, name: string) =>
+    req<Project>(`/api/projects/${projectId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ name }),
+    }),
+  uploadProjectFile: async (projectId: number, file: File): Promise<UploadedAttachment> => {
+    const fd = new FormData();
+    fd.append("file", file);
+    const res = await fetch(`/api/projects/${projectId}/upload`, {
+      method: "POST",
+      body: fd,
+    });
+    if (!res.ok) {
+      let detail = `Upload failed (HTTP ${res.status})`;
+      try {
+        const body = await res.json();
+        if (body?.detail) detail = String(body.detail);
+      } catch {
+        // ignore
+      }
+      throw new Error(detail);
+    }
+    return res.json() as Promise<UploadedAttachment>;
+  },
+  stopAgent: (projectId: number) =>
+    req<{ project_id: number; cancelled: boolean; killed_processes: number }>(
+      `/api/projects/${projectId}/stop`,
+      { method: "POST" }
+    ),
+  listProjectTree: (projectId: number, subpath = "") =>
+    req<{ root: string; files: ProjectFileEntry[] }>(
+      `/api/projects/${projectId}/tree?subpath=${encodeURIComponent(subpath)}`
+    ),
+  readProjectFileText: (projectId: number, path: string) =>
+    req<{ rel_path: string; filename: string; content: string; truncated: boolean }>(
+      `/api/projects/${projectId}/file-text?path=${encodeURIComponent(path)}`
+    ),
+  deleteProjectFile: (projectId: number, relPath: string) =>
+    req<{ deleted: boolean; rel_path: string }>(
+      `/api/projects/${projectId}/files/${relPath.split("/").map(encodeURIComponent).join("/")}`,
+      { method: "DELETE" }
+    ),
+  getProModels: () => req<ProModelsInfo>("/api/pro/models"),
   registerExistingProject: (path: string, scaffold_docs = false) =>
     req<Project>("/api/projects", {
       method: "POST",
@@ -102,7 +148,9 @@ export const api = {
     message: string,
     mode: "chat" | "debug" | "assign_task" | "plan_workflow",
     raw_logs = "",
-    require_private = false
+    require_private = false,
+    attachments: UploadedAttachment[] = [],
+    model_override?: string
   ) =>
     req<{
       user_message: ChatMessage;
@@ -110,7 +158,14 @@ export const api = {
       workflow?: WorkflowItem;
     }>(`/api/projects/${projectId}/chat`, {
       method: "POST",
-      body: JSON.stringify({ message, mode, raw_logs, require_private }),
+      body: JSON.stringify({
+        message,
+        mode,
+        raw_logs,
+        require_private,
+        attachments,
+        model_override: model_override || null,
+      }),
     }),
   rewindChat: (projectId: number, messageId: number) =>
     req<RewindResult>(`/api/projects/${projectId}/chat/${messageId}/rewind`, {

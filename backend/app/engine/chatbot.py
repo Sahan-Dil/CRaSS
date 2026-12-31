@@ -14,7 +14,11 @@ from app.engine.github_ops import (
 )
 from app.engine.indexer import load_workspace_knowledge
 from app.engine.pipeline import EventEmitter, _extract_json, run_task_pipeline
-from app.engine.pro_orchestrator import run_native_pro_agent, select_active_pro_engine
+from app.engine.pro_orchestrator import (
+    AgentCancelledError,
+    run_native_pro_agent,
+    select_active_pro_engine,
+)
 from app.engine.rollback import (
     capture_multi_repo_baseline,
     record_diff_snapshots_from_baseline,
@@ -81,6 +85,27 @@ async def _emit_tool_event(
         await emit_cb({"type": "agent_event", "event": ev})
 
 
+def _format_attachments_context(workspace_root: Path, attachments: list[dict[str, Any]]) -> str:
+    """Formats uploaded images, PDFs, media, and code files into structured context for Pro CLIs & Free LLMs."""
+    if not attachments:
+        return ""
+    lines = ["USER UPLOADED ATTACHMENTS (saved inside workspace; inspect/read/use them directly!):"]
+    text_exts = {".txt", ".md", ".json", ".csv", ".tsv", ".py", ".js", ".ts", ".tsx", ".jsx", ".html", ".css", ".sql", ".yml", ".yaml", ".xml", ".env", ".log"}
+    for att in attachments[:10]:
+        rel = str(att.get("rel_path") or "").strip()
+        fname = str(att.get("filename") or Path(rel).name)
+        mtype = str(att.get("media_type") or att.get("content_type") or "file")
+        full = (workspace_root / rel).resolve() if rel else None
+        lines.append(f"- {fname} ({mtype}) -> relative: `{rel}` | absolute: `{full}`")
+        if full and full.exists() and full.is_file() and full.suffix.lower() in text_exts and full.stat().st_size <= 64_000:
+            try:
+                snippet = full.read_text(encoding="utf-8", errors="replace")[:2500]
+                lines.append(f"  Preview of {fname}:\n```\n{snippet}\n```")
+            except Exception:
+                pass
+    return "\n".join(lines)
+
+
 async def _run_agentic_tool_chat(
     db: OfficeDB,
     router: MultiProviderRouter,
@@ -93,6 +118,7 @@ async def _run_agentic_tool_chat(
     require_private: bool = False,
     emit_cb: Optional[EventEmitter] = None,
     max_steps: int = 6,
+    model_override: Optional[str] = None,
 ) -> dict[str, Any]:
     """
     Real multi-step tool-use loop:
@@ -144,6 +170,7 @@ async def _run_agentic_tool_chat(
                 project_id=project["id"],
                 emit_cb=emit_cb,
                 timeout_sec=240.0,
+                model_override=model_override,
             )
             media_files: list[dict[str, Any]] = []
             written_files: list[str] = []
@@ -175,6 +202,14 @@ async def _run_agentic_tool_chat(
                     "engine": pro_res["engine"],
                     "session_id": pro_res.get("session_id"),
                 },
+            }
+        except AgentCancelledError:
+            return {
+                "answer": "Stopped by user.",
+                "tool_trace": [],
+                "media_files": [],
+                "written_files": [],
+                "llm": {"provider": "cancelled", "model": "stopped", "cost_usd": 0.0},
             }
         except Exception:
             # Seamlessly fall back to Free tool loop if Pro CLI fails or quota exhausted
@@ -366,14 +401,16 @@ async def handle_project_chat(
     raw_logs: str = "",
     require_private: bool = False,
     emit_cb: Optional[EventEmitter] = None,
+    attachments: Optional[list[dict[str, Any]]] = None,
+    model_override: Optional[str] = None,
 ) -> dict[str, Any]:
     """
     Unified Agentic Project Chatbot:
-    - mode="chat": Uses real tools (search_code, read_file, list_files, run_readonly_sql)
-      across ALL repos in the unified Workspace Root to answer with verified evidence.
-    - mode="debug": Runs deterministic log compression + DB/env drift check PLUS the
-      live agentic tool loop to investigate the real codebase and read-only DB.
-    - mode="assign_task": Creates a tracked task and runs the full agent pipeline (no auto-commit).
+    - Supports uploaded images, videos, audio, PDFs, documents, and code files (`attachments`).
+    - mode="plan_workflow": AI designs custom dynamic workflow for ANY domain & asks confirmation.
+    - mode="chat": Delegates natively to Pro CLI (`agy`/`claude`) when ON, or Free tool-loop when OFF.
+    - mode="debug": Deterministic log compression + DB/env drift check + live codebase/DB diagnosis.
+    - mode="assign_task": Direct task pipeline execution (no auto-commit).
     """
     project = db.get_project(project_id)
     if not project:
@@ -381,6 +418,9 @@ async def handle_project_chat(
 
     rt = router.get_runtime_settings()
     workspace_root = Path(project["path"] or rt["workspace_root"]).resolve()
+    att_list = attachments or []
+    att_context = _format_attachments_context(workspace_root, att_list)
+    enriched_message = f"{message}\n\n{att_context}".strip() if att_context else message
 
     user_msg = db.add_chat_message(
         project_id=project_id,
@@ -388,6 +428,7 @@ async def handle_project_chat(
         role="human",
         mode=mode,
         content=message,
+        metadata={"attachments": att_list} if att_list else {},
     )
 
     if mode == "plan_workflow":
@@ -396,7 +437,7 @@ async def handle_project_chat(
             router=router,
             cfg=cfg,
             project_id=project_id,
-            goal=message,
+            goal=enriched_message,
             require_private=require_private,
             chat_message_id=user_msg["id"],
             emit_cb=emit_cb,
@@ -510,11 +551,12 @@ async def handle_project_chat(
             cfg=cfg,
             project=project,
             workspace_root=workspace_root,
-            user_message=message,
+            user_message=enriched_message,
             role=AgentRole.DEBUGGER,
             extra_context=extra,
             require_private=require_private,
             emit_cb=emit_cb,
+            model_override=model_override,
         )
         triage["diagnosis"] = agent_res["answer"]
         bot_msg = db.add_chat_message(
@@ -540,11 +582,12 @@ async def handle_project_chat(
         cfg=cfg,
         project=project,
         workspace_root=workspace_root,
-        user_message=message,
+        user_message=enriched_message,
         role=AgentRole.TECH_LEAD,
         extra_context=extra,
         require_private=require_private,
         emit_cb=emit_cb,
+        model_override=model_override,
     )
     llm_meta = agent_res.get("llm") or {}
     bot_msg = db.add_chat_message(

@@ -548,3 +548,59 @@ def test_dynamic_self_healing_pro_orchestrator_and_workflow_resume(tmp_path: Pat
     assert any(m["rel_path"] == "outputs/art.png" for m in res_data["assistant_message"]["metadata"]["media_files"])
 
 
+def test_uploads_file_browser_rename_stop_and_models_api(tmp_path: Path, monkeypatch):
+    client, db = _setup_client(tmp_path, monkeypatch)
+
+    qc = client.post("/api/chats/new", json={"title": "Design Review"}).json()
+
+    # 1. Rename Quick Chat
+    ren = client.patch(f"/api/projects/{qc['id']}", json={"name": "Sigiri Apsara 2050"})
+    assert ren.status_code == 200
+    assert ren.json()["name"] == "Sigiri Apsara 2050"
+
+    # 2. Multipart Upload (image + text code file)
+    up_img = client.post(
+        f"/api/projects/{qc['id']}/upload",
+        files={"file": ("reference.png", b"\x89PNG\r\n\x1a\nIMGDATA", "image/png")},
+    )
+    assert up_img.status_code == 200, up_img.text
+    img_att = up_img.json()
+    assert img_att["media_type"] == "image"
+    assert img_att["rel_path"].startswith("_uploads/")
+
+    up_txt = client.post(
+        f"/api/projects/{qc['id']}/upload",
+        files={"file": ("notes.md", b"# Prompt Notes\nUse warm golden light.\n", "text/markdown")},
+    )
+    assert up_txt.status_code == 200
+    txt_att = up_txt.json()
+
+    # 3. File Tree & Text Artifact Preview
+    tree = client.get(f"/api/projects/{qc['id']}/tree").json()
+    rels = [f["rel_path"] for f in tree["files"]]
+    assert img_att["rel_path"] in rels
+    assert txt_att["rel_path"] in rels
+
+    txt_preview = client.get(
+        f"/api/projects/{qc['id']}/file-text", params={"path": txt_att["rel_path"]}
+    )
+    assert txt_preview.status_code == 200
+    assert "warm golden light" in txt_preview.json()["content"]
+
+    # 4. Safe Delete of uploaded artifact
+    del_f = client.delete(f"/api/projects/{qc['id']}/files/{txt_att['rel_path']}")
+    assert del_f.status_code == 200
+    assert del_f.json()["deleted"] is True
+
+    # 5. Stop / Cancel Agent endpoint
+    stop_res = client.post(f"/api/projects/{qc['id']}/stop")
+    assert stop_res.status_code == 200
+    assert stop_res.json()["cancelled"] is True
+
+    # 6. Live Pro Models & Quota endpoint
+    models_res = client.get("/api/pro/models")
+    assert models_res.status_code == 200
+    assert "claude_models" in models_res.json()
+
+
+

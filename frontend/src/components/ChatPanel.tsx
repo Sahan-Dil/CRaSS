@@ -2,38 +2,64 @@ import { useEffect, useRef, useState } from "react";
 import {
   Bot,
   Bug,
+  Check,
   Code2,
+  Copy,
   Download,
+  FileText,
   FolderOpen,
+  Gauge,
   GitBranch,
   Lock,
   MessageSquare,
+  Mic,
+  MicOff,
   PanelRight,
+  Paperclip,
   Play,
   Rocket,
   RotateCcw,
   Send,
   Sparkles,
+  Square,
   Trash2,
+  Upload,
   User,
+  X,
 } from "lucide-react";
-import type { ChatMessage, MediaFileItem, Project, RewindResult, WorkflowItem } from "../types";
+import { api } from "../api";
+import type {
+  ChatMessage,
+  MediaFileItem,
+  ProModelsInfo,
+  Project,
+  RewindResult,
+  UploadedAttachment,
+  WorkflowItem,
+} from "../types";
+import { MarkdownContent } from "./MarkdownContent";
 
 interface ChatPanelProps {
   project: Project | null;
   messages: ChatMessage[];
   workflows: WorkflowItem[];
+  proModels: ProModelsInfo | null;
+  streamingText: string;
   sending: boolean;
   executingWorkflowId: number | null;
   showRightPanel: boolean;
   onToggleRightPanel: () => void;
   onOpenFolder: () => Promise<void>;
   onClearChat: () => Promise<void>;
+  onStopAgent: () => Promise<void>;
+  onNotify: (msg: string, isError?: boolean) => void;
   onSend: (
     message: string,
     mode: "chat" | "debug" | "assign_task" | "plan_workflow",
     rawLogs: string,
-    requirePrivate: boolean
+    requirePrivate: boolean,
+    attachments: UploadedAttachment[],
+    modelOverride?: string
   ) => Promise<void>;
   onRewindChat: (messageId: number) => Promise<RewindResult | null>;
   onExecuteWorkflow: (
@@ -51,16 +77,40 @@ interface ChatPanelProps {
   ) => Promise<void>;
 }
 
+const SLASH_COMMANDS: Array<{
+  cmd: string;
+  desc: string;
+  mode: "chat" | "debug" | "assign_task" | "plan_workflow";
+  prefix: string;
+}> = [
+  { cmd: "/plan", desc: "Design & confirm a dynamic AI workflow", mode: "plan_workflow", prefix: "" },
+  { cmd: "/img", desc: "Generate or edit an image with AI", mode: "plan_workflow", prefix: "Generate an image: " },
+  { cmd: "/video", desc: "Plan & execute a video/audio editing pipeline", mode: "plan_workflow", prefix: "Create/edit video: " },
+  { cmd: "/debug", desc: "Debug a live bug, log error, or DB sync issue", mode: "debug", prefix: "" },
+  { cmd: "/review", desc: "Review code, architecture, or an open PR", mode: "chat", prefix: "Review " },
+  { cmd: "/quick", desc: "Run a quick direct task (no plan pause)", mode: "assign_task", prefix: "" },
+];
+
+function formatSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 export function ChatPanel({
   project,
   messages,
   workflows,
+  proModels,
+  streamingText,
   sending,
   executingWorkflowId,
   showRightPanel,
   onToggleRightPanel,
   onOpenFolder,
   onClearChat,
+  onStopAgent,
+  onNotify,
   onSend,
   onRewindChat,
   onExecuteWorkflow,
@@ -71,22 +121,149 @@ export function ChatPanel({
     "plan_workflow"
   );
   const [requirePrivate, setRequirePrivate] = useState(false);
+  const [modelOverride, setModelOverride] = useState<string>("");
+  const [showQuota, setShowQuota] = useState(false);
+  const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
+  const [uploading, setUploading] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const [listening, setListening] = useState(false);
+  const [copiedMsgId, setCopiedMsgId] = useState<number | null>(null);
   const [rewindingMsgId, setRewindingMsgId] = useState<number | null>(null);
+
   const bottomRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const recognitionRef = useRef<unknown>(null);
+
+  const isBusy = sending || executingWorkflowId !== null;
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages.length, sending, executingWorkflowId]);
+  }, [messages.length, sending, executingWorkflowId, streamingText]);
+
+  // Clear pending uploads when switching projects
+  useEffect(() => {
+    setAttachments([]);
+  }, [project?.id]);
+
+  const uploadFiles = async (fileList: File[]) => {
+    if (!project || fileList.length === 0) return;
+    setUploading(true);
+    try {
+      const uploaded: UploadedAttachment[] = [];
+      for (const f of fileList) {
+        const res = await api.uploadProjectFile(project.id, f);
+        uploaded.push(res);
+      }
+      setAttachments((prev) => [...prev, ...uploaded]);
+      onNotify(`Attached ${uploaded.length} file(s).`);
+    } catch (err) {
+      onNotify(String(err), true);
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = Array.from(e.clipboardData?.items || []);
+    const pastedFiles: File[] = [];
+    for (const item of items) {
+      if (item.kind === "file") {
+        const f = item.getAsFile();
+        if (f) pastedFiles.push(f);
+      }
+    }
+    if (pastedFiles.length > 0) {
+      e.preventDefault();
+      void uploadFiles(pastedFiles);
+    }
+  };
+
+  const handleDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    setDragging(false);
+    const dropped = Array.from(e.dataTransfer?.files || []);
+    if (dropped.length > 0) {
+      void uploadFiles(dropped);
+    }
+  };
+
+  const toggleVoiceInput = () => {
+    const SpeechRec =
+      (window as unknown as Record<string, unknown>).SpeechRecognition ||
+      (window as unknown as Record<string, unknown>).webkitSpeechRecognition;
+    if (!SpeechRec) {
+      onNotify("Voice input requires Chrome or Edge browser.", true);
+      return;
+    }
+    if (listening && recognitionRef.current) {
+      (recognitionRef.current as { stop: () => void }).stop();
+      setListening(false);
+      return;
+    }
+    const rec = new (SpeechRec as new () => {
+      continuous: boolean;
+      interimResults: boolean;
+      lang: string;
+      onresult: (ev: { results: ArrayLike<{ 0: { transcript: string }; isFinal: boolean }> }) => void;
+      onerror: () => void;
+      onend: () => void;
+      start: () => void;
+      stop: () => void;
+    })();
+    rec.continuous = true;
+    rec.interimResults = false;
+    rec.lang = "en-US";
+    rec.onresult = (ev) => {
+      let transcript = "";
+      for (let i = 0; i < ev.results.length; i++) {
+        if (ev.results[i].isFinal) {
+          transcript += ev.results[i][0].transcript + " ";
+        }
+      }
+      if (transcript.trim()) {
+        setInput((prev) => `${prev}${prev ? " " : ""}${transcript.trim()}`);
+      }
+    };
+    rec.onerror = () => setListening(false);
+    rec.onend = () => setListening(false);
+    recognitionRef.current = rec;
+    rec.start();
+    setListening(true);
+  };
+
+  const handleExportMarkdown = () => {
+    if (!project || messages.length === 0) return;
+    const lines = [
+      `# ${project.name} - Chat Export`,
+      `Workspace: ${project.path}`,
+      "",
+      ...messages.map(
+        (m) =>
+          `## ${m.sender === "user" ? "You" : m.role.toUpperCase()} (${m.mode})\n\n${m.content}\n`
+      ),
+    ];
+    const blob = new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${project.name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-chat.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!project || !input.trim() || sending) return;
-    const text = input.trim();
+    if (!project || (!input.trim() && attachments.length === 0) || isBusy) return;
+    const text =
+      input.trim() ||
+      `Analyze or process the attached file(s): ${attachments.map((a) => a.filename).join(", ")}`;
     const logs = mode === "debug" ? rawLogs : "";
+    const currentAttachments = [...attachments];
     setInput("");
+    setAttachments([]);
     if (mode === "debug") setRawLogs("");
-    await onSend(text, mode, logs, requirePrivate);
+    await onSend(text, mode, logs, requirePrivate, currentAttachments, modelOverride || undefined);
   };
 
   const handleRewind = async (msg: ChatMessage) => {
@@ -104,18 +281,19 @@ export function ChatPanel({
     try {
       const res = await onRewindChat(msg.id);
       if (res) {
-        if (res.restored_message) {
-          setInput(res.restored_message);
-        }
-        if (res.restored_mode) {
-          setMode(res.restored_mode);
-        }
+        if (res.restored_message) setInput(res.restored_message);
+        if (res.restored_mode) setMode(res.restored_mode);
         window.setTimeout(() => inputRef.current?.focus(), 60);
       }
     } finally {
       setRewindingMsgId(null);
     }
   };
+
+  const slashMatches =
+    input.startsWith("/") && !input.includes(" ")
+      ? SLASH_COMMANDS.filter((s) => s.cmd.startsWith(input.toLowerCase()))
+      : [];
 
   if (!project) {
     return (
@@ -126,17 +304,50 @@ export function ChatPanel({
             Welcome to CRaSS AI Orchestrator
           </h2>
           <p className="mt-2 text-sm text-slate-400">
-            Select or create a project on the left. CRaSS routes real work directly
-            through Antigravity (Google One Pro) or Claude Code Pro with dynamic
-            AI-defined workflows, Git/PR lifecycle, and instant Time-Travel Undo.
+            Click <b>New Chat</b> or select a project on the left. Upload images,
+            PDFs, videos, or code files, orchestrate Antigravity & Claude Code
+            natively, and preview artifacts inline.
           </p>
         </div>
       </main>
     );
   }
 
+  const fileUrl = (relPath: string) =>
+    `/api/projects/${project.id}/files/${relPath
+      .split("/")
+      .map(encodeURIComponent)
+      .join("/")}`;
+
   return (
-    <main className="flex min-w-0 flex-1 flex-col bg-slate-950">
+    <main
+      onDragOver={(e) => {
+        e.preventDefault();
+        setDragging(true);
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setDragging(false);
+      }}
+      onDrop={handleDrop}
+      className="relative flex min-w-0 flex-1 flex-col bg-slate-950"
+    >
+      {/* Full-pane Drag & Drop Overlay */}
+      {dragging && (
+        <div
+          onDragLeave={() => setDragging(false)}
+          onDrop={handleDrop}
+          className="absolute inset-0 z-40 flex flex-col items-center justify-center bg-indigo-950/85 backdrop-blur-sm border-2 border-dashed border-indigo-400"
+        >
+          <Upload className="mb-3 h-12 w-12 text-indigo-300" />
+          <p className="text-base font-semibold text-white">
+            Drop images, videos, audio, PDFs, or code files here
+          </p>
+          <p className="mt-1 text-xs text-indigo-200">
+            Saved cleanly to {project.name}/_uploads/ and attached to your prompt
+          </p>
+        </div>
+      )}
+
       {/* Header */}
       <header className="flex items-center justify-between border-b border-slate-800 bg-slate-900/50 px-5 py-3">
         <div className="min-w-0">
@@ -167,18 +378,28 @@ export function ChatPanel({
             <Code2 className="h-3.5 w-3.5 text-sky-400" /> VS Code
           </a>
           {messages.length > 0 && (
-            <button
-              type="button"
-              onClick={() => {
-                if (window.confirm(`Clear all chat messages in "${project.name}"?`)) {
-                  void onClearChat();
-                }
-              }}
-              title="Clear chat history"
-              className="flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-300 hover:border-rose-500/60 hover:text-rose-200"
-            >
-              <Trash2 className="h-3.5 w-3.5" /> Clear
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={handleExportMarkdown}
+                title="Export conversation as Markdown"
+                className="flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2 py-1.5 text-xs font-medium text-slate-300 hover:text-white"
+              >
+                <Download className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (window.confirm(`Clear all chat messages in "${project.name}"?`)) {
+                    void onClearChat();
+                  }
+                }}
+                title="Clear chat history"
+                className="flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2 py-1.5 text-xs font-medium text-slate-300 hover:border-rose-500/60 hover:text-rose-200"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            </>
           )}
           <button
             type="button"
@@ -203,10 +424,10 @@ export function ChatPanel({
               Ready to orchestrate {project.name}
             </p>
             <p className="mt-1 text-xs text-slate-400">
-              Use <b>Plan & Orchestrate</b> for ANY project (feature build, live
-              bugfix, video/photo/audio editing, game dev, AI bot, research).
-              AI designs the custom workflow, asks you to confirm, then executes
-              natively through Antigravity or Claude Code.
+              Drag & drop images/videos/PDFs/code, paste screenshots with{" "}
+              <kbd className="rounded bg-slate-800 px-1 py-0.5 text-[10px]">Ctrl+V</kbd>,
+              type <kbd className="rounded bg-slate-800 px-1 py-0.5 text-[10px]">/</kbd>{" "}
+              for quick commands, or dictate with the Mic button.
             </p>
           </div>
         )}
@@ -224,6 +445,9 @@ export function ChatPanel({
             !isUser &&
             Boolean(m.metadata?.awaiting_confirmation) &&
             embeddedWf !== null;
+          const userAttachments = Array.isArray(m.metadata?.attachments)
+            ? (m.metadata.attachments as UploadedAttachment[])
+            : [];
 
           return (
             <div
@@ -243,7 +467,7 @@ export function ChatPanel({
                     : "border border-slate-800 bg-slate-900 text-slate-100"
                 }`}
               >
-                <div className="mb-1 flex items-center justify-between gap-3 text-[10px] uppercase tracking-wider opacity-80">
+                <div className="mb-1.5 flex items-center justify-between gap-3 text-[10px] uppercase tracking-wider opacity-80">
                   <div className="flex items-center gap-2">
                     <span>{isUser ? "You" : m.role.replace("_", " ")}</span>
                     <span>·</span>
@@ -258,24 +482,74 @@ export function ChatPanel({
                     )}
                   </div>
 
-                  {/* Time-Travel Undo & Edit on EVERY user message */}
-                  {isUser && (
+                  <div className="flex items-center gap-1.5">
                     <button
                       type="button"
-                      disabled={rewindingMsgId === m.id}
-                      onClick={() => void handleRewind(m)}
-                      className="flex items-center gap-1 rounded bg-white/15 px-1.5 py-0.5 text-[9.5px] font-medium normal-case text-white hover:bg-white/25 disabled:opacity-40"
-                      title="Undo all changes from this message onward & restore into input box"
+                      onClick={() => {
+                        void navigator.clipboard.writeText(m.content);
+                        setCopiedMsgId(m.id);
+                        window.setTimeout(() => setCopiedMsgId(null), 1500);
+                      }}
+                      className="rounded p-0.5 opacity-80 hover:opacity-100"
+                      title="Copy message"
                     >
-                      <RotateCcw className="h-2.5 w-2.5" />
-                      {rewindingMsgId === m.id ? "Rewinding..." : "Undo & Edit"}
+                      {copiedMsgId === m.id ? (
+                        <Check className="h-3 w-3 text-emerald-300" />
+                      ) : (
+                        <Copy className="h-3 w-3" />
+                      )}
                     </button>
-                  )}
+
+                    {isUser && (
+                      <button
+                        type="button"
+                        disabled={rewindingMsgId === m.id}
+                        onClick={() => void handleRewind(m)}
+                        className="flex items-center gap-1 rounded bg-white/15 px-1.5 py-0.5 text-[9.5px] font-medium normal-case text-white hover:bg-white/25 disabled:opacity-40"
+                        title="Undo all changes from this message onward & restore into input box"
+                      >
+                        <RotateCcw className="h-2.5 w-2.5" />
+                        {rewindingMsgId === m.id ? "Rewinding..." : "Undo & Edit"}
+                      </button>
+                    )}
+                  </div>
                 </div>
 
-                <pre className="whitespace-pre-wrap font-sans text-[13px]">
-                  {m.content}
-                </pre>
+                {/* User Attached Files / Images Preview */}
+                {isUser && userAttachments.length > 0 && (
+                  <div className="mb-2 flex flex-wrap gap-2">
+                    {userAttachments.map((att) => (
+                      <a
+                        key={att.rel_path}
+                        href={fileUrl(att.rel_path)}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="overflow-hidden rounded-lg border border-white/20 bg-black/20"
+                      >
+                        {att.media_type === "image" ? (
+                          <img
+                            src={fileUrl(att.rel_path)}
+                            alt={att.filename}
+                            className="h-24 w-24 object-cover"
+                          />
+                        ) : (
+                          <div className="flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] text-white">
+                            <FileText className="h-3.5 w-3.5" />
+                            <span className="max-w-[160px] truncate">{att.filename}</span>
+                          </div>
+                        )}
+                      </a>
+                    ))}
+                  </div>
+                )}
+
+                {isUser ? (
+                  <pre className="whitespace-pre-wrap font-sans text-[13px]">
+                    {m.content}
+                  </pre>
+                ) : (
+                  <MarkdownContent content={m.content} />
+                )}
 
                 {/* Inline Media Previews (Generated Images, Videos, Audio) */}
                 {!isUser &&
@@ -283,10 +557,7 @@ export function ChatPanel({
                   (m.metadata.media_files as MediaFileItem[]).length > 0 && (
                     <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
                       {(m.metadata.media_files as MediaFileItem[]).map((mf) => {
-                        const url = `/api/projects/${project.id}/files/${mf.rel_path
-                          .split("/")
-                          .map(encodeURIComponent)
-                          .join("/")}`;
+                        const url = fileUrl(mf.rel_path);
                         return (
                           <div
                             key={mf.rel_path}
@@ -297,7 +568,7 @@ export function ChatPanel({
                                 <img
                                   src={url}
                                   alt={mf.filename}
-                                  className="max-h-60 w-full rounded-lg object-contain bg-slate-900"
+                                  className="max-h-60 w-full rounded-lg bg-slate-900 object-contain"
                                 />
                               </a>
                             )}
@@ -423,18 +694,45 @@ export function ChatPanel({
           );
         })}
 
-        {(sending || executingWorkflowId !== null) && (
-          <div className="flex items-center gap-2 text-xs text-indigo-300">
-            <span className="h-2 w-2 animate-ping rounded-full bg-indigo-400" />
-            {executingWorkflowId !== null
-              ? `Executing Workflow #${executingWorkflowId} via Pro Orchestrator (watch live stream on the right)...`
-              : mode === "plan_workflow"
-                ? "AI Orchestrator designing your custom dynamic workflow..."
-                : mode === "assign_task"
-                  ? "Running task pipeline..."
-                  : mode === "debug"
-                    ? "Investigating live/DB issue..."
-                    : "Inspecting project context..."}
+        {/* Live Token Streaming Bubble */}
+        {isBusy && streamingText && (
+          <div className="flex gap-3">
+            <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-indigo-600/20 text-indigo-300 ring-1 ring-indigo-500/40">
+              <Bot className="h-4 w-4 animate-pulse" />
+            </div>
+            <div className="max-w-2xl rounded-2xl border border-indigo-500/40 bg-slate-900/90 px-4 py-3 text-sm text-slate-100">
+              <div className="mb-1 flex items-center gap-2 text-[10px] uppercase tracking-wider text-indigo-300">
+                <span className="h-1.5 w-1.5 animate-ping rounded-full bg-indigo-400" />
+                <span>Live Streaming Output</span>
+              </div>
+              <MarkdownContent content={streamingText} />
+            </div>
+          </div>
+        )}
+
+        {isBusy && (
+          <div className="flex items-center justify-between rounded-xl border border-indigo-500/30 bg-indigo-950/30 px-3 py-2 text-xs text-indigo-200">
+            <div className="flex items-center gap-2">
+              <span className="h-2 w-2 animate-ping rounded-full bg-indigo-400" />
+              <span>
+                {executingWorkflowId !== null
+                  ? `Executing Workflow #${executingWorkflowId} via Pro Orchestrator...`
+                  : mode === "plan_workflow"
+                    ? "AI Orchestrator designing your custom dynamic workflow..."
+                    : mode === "assign_task"
+                      ? "Running task pipeline..."
+                      : mode === "debug"
+                        ? "Investigating live/DB issue..."
+                        : "Running native agent..."}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void onStopAgent()}
+              className="flex items-center gap-1 rounded-md border border-rose-500/50 bg-rose-600/25 px-2.5 py-1 text-[11px] font-semibold text-rose-200 hover:bg-rose-600/45"
+            >
+              <Square className="h-3 w-3 fill-current" /> Stop
+            </button>
           </div>
         )}
         <div ref={bottomRef} />
@@ -443,8 +741,49 @@ export function ChatPanel({
       {/* Composer */}
       <form
         onSubmit={handleSubmit}
-        className="border-t border-slate-800 bg-slate-900/60 p-4"
+        className="relative border-t border-slate-800 bg-slate-900/60 p-4"
       >
+        {/* Slash Command Autocomplete Menu */}
+        {slashMatches.length > 0 && (
+          <div className="absolute bottom-full left-4 right-4 mb-1 overflow-hidden rounded-xl border border-indigo-500/40 bg-slate-900 shadow-2xl">
+            {slashMatches.map((sc) => (
+              <button
+                key={sc.cmd}
+                type="button"
+                onClick={() => {
+                  setMode(sc.mode);
+                  setInput(sc.prefix);
+                  inputRef.current?.focus();
+                }}
+                className="flex w-full items-center justify-between px-3 py-2 text-left text-xs hover:bg-indigo-600/25"
+              >
+                <span className="font-mono font-semibold text-indigo-300">{sc.cmd}</span>
+                <span className="text-slate-400">{sc.desc}</span>
+              </button>
+            ))}
+          </div>
+        )}
+
+        {/* Quota Popover */}
+        {showQuota && proModels?.agy_quota && (
+          <div className="mb-2 rounded-xl border border-sky-500/40 bg-slate-950 p-2.5 text-[11px]">
+            <div className="mb-1 flex items-center justify-between">
+              <span className="font-semibold text-sky-300">Live Antigravity Quota Usage</span>
+              <button
+                type="button"
+                onClick={() => setShowQuota(false)}
+                className="text-slate-400 hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <pre className="max-h-32 overflow-y-auto whitespace-pre-wrap font-mono text-[10px] text-slate-300">
+              {proModels.agy_quota}
+            </pre>
+          </div>
+        )}
+
+        {/* Mode Pills + Live Model Selector + Quota + Private Toggle */}
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1.5">
             <ModePill
@@ -463,7 +802,7 @@ export function ChatPanel({
               active={mode === "debug"}
               onClick={() => setMode("debug")}
               icon={<Bug className="h-3.5 w-3.5" />}
-              label="Debug Live / DB"
+              label="Debug"
             />
             <ModePill
               active={mode === "assign_task"}
@@ -473,16 +812,85 @@ export function ChatPanel({
             />
           </div>
 
-          <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-400 hover:text-slate-200">
-            <input
-              type="checkbox"
-              checked={requirePrivate}
-              onChange={(e) => setRequirePrivate(e.target.checked)}
-              className="rounded border-slate-700 bg-slate-950"
-            />
-            <Lock className="h-3 w-3" /> Private Only
-          </label>
+          <div className="flex items-center gap-2">
+            {/* Live Model Picker */}
+            <select
+              value={modelOverride}
+              onChange={(e) => setModelOverride(e.target.value)}
+              title="Choose specific Pro model or leave on Auto Tier Routing"
+              className="max-w-[170px] rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] text-slate-200 focus:border-indigo-500 focus:outline-none"
+            >
+              <option value="">Auto Model Routing</option>
+              {(proModels?.agy_models || []).map((m) => (
+                <option key={`agy-${m}`} value={m}>
+                  agy: {m}
+                </option>
+              ))}
+              {proModels?.claude_installed &&
+                proModels.claude_models.map((m) => (
+                  <option key={`cl-${m}`} value={m}>
+                    claude: {m}
+                  </option>
+                ))}
+            </select>
+
+            {proModels?.agy_quota && (
+              <button
+                type="button"
+                onClick={() => setShowQuota((s) => !s)}
+                title="View live Google One Pro / Antigravity quota"
+                className="flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] text-sky-300 hover:border-sky-500"
+              >
+                <Gauge className="h-3 w-3" /> Quota
+              </button>
+            )}
+
+            <label className="flex cursor-pointer items-center gap-1 text-[11px] text-slate-400 hover:text-slate-200">
+              <input
+                type="checkbox"
+                checked={requirePrivate}
+                onChange={(e) => setRequirePrivate(e.target.checked)}
+                className="rounded border-slate-700 bg-slate-950"
+              />
+              <Lock className="h-3 w-3" /> Private
+            </label>
+          </div>
         </div>
+
+        {/* Pending Uploaded Attachments Strip */}
+        {attachments.length > 0 && (
+          <div className="mb-2 flex flex-wrap gap-2 rounded-xl border border-slate-800 bg-slate-950/90 p-2">
+            {attachments.map((att, idx) => (
+              <div
+                key={`${att.rel_path}-${idx}`}
+                className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-200"
+              >
+                {att.media_type === "image" ? (
+                  <img
+                    src={fileUrl(att.rel_path)}
+                    alt={att.filename}
+                    className="h-7 w-7 rounded object-cover"
+                  />
+                ) : (
+                  <FileText className="h-3.5 w-3.5 text-indigo-400" />
+                )}
+                <div className="max-w-[140px]">
+                  <p className="truncate font-medium">{att.filename}</p>
+                  <p className="text-[9.5px] text-slate-400">{formatSize(att.size_bytes)}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setAttachments((prev) => prev.filter((_, i) => i !== idx))
+                  }
+                  className="rounded p-0.5 text-slate-400 hover:text-rose-300"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
 
         {mode === "debug" && (
           <textarea
@@ -495,10 +903,46 @@ export function ChatPanel({
         )}
 
         <div className="flex items-end gap-2">
+          {/* Hidden File Picker + Paperclip + Voice Mic */}
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            onChange={(e) => {
+              const picked = Array.from(e.target.files || []);
+              if (picked.length > 0) void uploadFiles(picked);
+              e.target.value = "";
+            }}
+            className="hidden"
+          />
+          <button
+            type="button"
+            disabled={uploading}
+            onClick={() => fileInputRef.current?.click()}
+            title="Attach images, videos, audio, PDFs, spreadsheets, or code files"
+            className="flex h-11 w-10 shrink-0 items-center justify-center rounded-xl border border-slate-700 bg-slate-950 text-slate-300 hover:border-indigo-500 hover:text-white disabled:opacity-40"
+          >
+            <Paperclip className={`h-4 w-4 ${uploading ? "animate-pulse text-indigo-400" : ""}`} />
+          </button>
+
+          <button
+            type="button"
+            onClick={toggleVoiceInput}
+            title={listening ? "Stop voice dictation" : "Speak prompt (Voice to Text)"}
+            className={`flex h-11 w-10 shrink-0 items-center justify-center rounded-xl border transition ${
+              listening
+                ? "border-rose-500 bg-rose-600/25 text-rose-300 animate-pulse"
+                : "border-slate-700 bg-slate-950 text-slate-300 hover:border-indigo-500 hover:text-white"
+            }`}
+          >
+            {listening ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+          </button>
+
           <textarea
             ref={inputRef}
             value={input}
             onChange={(e) => setInput(e.target.value)}
+            onPaste={handlePaste}
             onKeyDown={(e) => {
               if (e.key === "Enter" && !e.shiftKey) {
                 e.preventDefault();
@@ -508,22 +952,33 @@ export function ChatPanel({
             rows={2}
             placeholder={
               mode === "plan_workflow"
-                ? "Describe ANY goal (feature build, live hotfix, video/audio edit, game dev, AI bot, research)... AI plans first & asks you to confirm!"
+                ? "Describe ANY goal, drag/drop files, paste screenshots (Ctrl+V), or type / for commands..."
                 : mode === "chat"
-                  ? `Ask anything about ${project.name} (routes to native Pro CLI when enabled)...`
+                  ? `Ask anything about ${project.name}, or attach images/files to inspect...`
                   : mode === "debug"
-                    ? "Describe the live bug or DB sync issue..."
+                    ? "Describe the live bug or attach screenshots/logs..."
                     : "Quick direct task run on uncommitted workspace..."
             }
             className="flex-1 resize-none rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
           />
-          <button
-            type="submit"
-            disabled={sending || executingWorkflowId !== null || !input.trim()}
-            className="flex h-11 items-center gap-1.5 rounded-xl bg-indigo-600 px-4 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-40"
-          >
-            <Send className="h-4 w-4" /> Send
-          </button>
+
+          {isBusy ? (
+            <button
+              type="button"
+              onClick={() => void onStopAgent()}
+              className="flex h-11 items-center gap-1.5 rounded-xl bg-rose-600 px-4 text-xs font-semibold text-white hover:bg-rose-500"
+            >
+              <Square className="h-3.5 w-3.5 fill-current" /> Stop
+            </button>
+          ) : (
+            <button
+              type="submit"
+              disabled={uploading || (!input.trim() && attachments.length === 0)}
+              className="flex h-11 items-center gap-1.5 rounded-xl bg-indigo-600 px-4 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-40"
+            >
+              <Send className="h-4 w-4" /> Send
+            </button>
+          )}
         </div>
       </form>
     </main>

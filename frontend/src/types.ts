@@ -26,6 +26,34 @@ export interface MediaFileItem {
   size_bytes: number;
 }
 
+export interface UploadedAttachment {
+  rel_path: string;
+  abs_path?: string;
+  filename: string;
+  original_name?: string;
+  content_type?: string;
+  media_type: "image" | "video" | "audio" | "file";
+  size_bytes: number;
+}
+
+export interface ProjectFileEntry {
+  rel_path: string;
+  filename: string;
+  folder: string;
+  ext: string;
+  media_type: "image" | "video" | "audio" | "text" | "file";
+  size_bytes: number;
+  modified_ts: number;
+}
+
+export interface ProModelsInfo {
+  agy_installed: boolean;
+  agy_models: string[];
+  agy_quota: string;
+  claude_installed: boolean;
+  claude_models: string[];
+}
+
 export interface WorkspaceDir {
   name: string;
   path: string;

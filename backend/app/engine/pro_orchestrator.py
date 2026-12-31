@@ -57,6 +57,74 @@ CLAUDE_TIER_PREFS: dict[str, list[tuple[Optional[str], Optional[str]]]] = {
 # In-memory cache of live `agy models` output (refreshes every 10 minutes)
 _AGY_MODELS_CACHE: dict[str, Any] = {"ts": 0.0, "models": []}
 
+# Active Pro CLI subprocess registry for instant Stop / Cancel from the UI
+_ACTIVE_PROCS: dict[int, set[asyncio.subprocess.Process]] = {}
+_CANCELLED_PROJECTS: set[int] = set()
+
+
+class AgentCancelledError(RuntimeError):
+    """Raised when the user clicks Stop to cancel a running agent."""
+
+
+def _register_proc(project_id: Optional[int], proc: asyncio.subprocess.Process) -> None:
+    if project_id is None:
+        return
+    _CANCELLED_PROJECTS.discard(project_id)
+    _ACTIVE_PROCS.setdefault(project_id, set()).add(proc)
+
+
+def _unregister_proc(project_id: Optional[int], proc: asyncio.subprocess.Process) -> None:
+    if project_id is None:
+        return
+    bucket = _ACTIVE_PROCS.get(project_id)
+    if bucket:
+        bucket.discard(proc)
+        if not bucket:
+            _ACTIVE_PROCS.pop(project_id, None)
+
+
+def cancel_active_runs(project_id: int) -> dict[str, Any]:
+    """Immediately terminates all active `agy`/`claude` subprocesses for `project_id`."""
+    _CANCELLED_PROJECTS.add(project_id)
+    procs = list(_ACTIVE_PROCS.get(project_id) or [])
+    killed = 0
+    for p in procs:
+        if p.returncode is None:
+            try:
+                p.kill()
+                killed += 1
+            except Exception:
+                pass
+    return {"project_id": project_id, "cancelled": True, "killed_processes": killed}
+
+
+def get_live_models_and_quota(cfg: Settings) -> dict[str, Any]:
+    """Returns live `agy models`, `agy usage` quota summary, and `claude` model choices."""
+    agy_cli = _find_cli_binary(cfg.agy_cli)
+    claude_cli = _find_cli_binary(cfg.claude_code_cli)
+    agy_models = discover_agy_models(agy_cli) if agy_cli else []
+    quota_raw = ""
+    if agy_cli:
+        try:
+            proc = subprocess.run(
+                [agy_cli, "usage"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=8,
+            )
+            quota_raw = (proc.stdout or proc.stderr or "").replace("\u2014", "-").strip()[:1200]
+        except Exception:
+            quota_raw = ""
+    return {
+        "agy_installed": agy_cli is not None,
+        "agy_models": agy_models,
+        "agy_quota": quota_raw,
+        "claude_installed": claude_cli is not None,
+        "claude_models": ["opus", "sonnet", "haiku"],
+    }
+
 
 def _model_encodes_effort(model_name: Optional[str]) -> bool:
     """Returns True if the model slug already includes an effort suffix like -low/-medium/-high."""
@@ -310,6 +378,7 @@ async def run_native_pro_agent(
     dynamic_agents: Optional[dict[str, dict[str, str]]] = None,
     emit_cb: Optional[EventEmitter] = None,
     timeout_sec: float = 360.0,
+    model_override: Optional[str] = None,
 ) -> dict[str, Any]:
     """
     Delegates real work directly to the native production CLI (`agy` or `claude`)
@@ -318,6 +387,8 @@ async def run_native_pro_agent(
     """
     root = workspace_root.resolve()
     clean_prompt = prompt.replace("\u2014", "-")
+    if project_id is not None:
+        _CANCELLED_PROJECTS.discard(project_id)
 
     engines_to_try = [engine]
     for alt in list_enabled_pro_engines(router, preferred=engine):
@@ -341,6 +412,7 @@ async def run_native_pro_agent(
                     session_id=session_id,
                     emit_cb=emit_cb,
                     timeout_sec=timeout_sec,
+                    model_override=model_override,
                 )
             if eng == "claude":
                 return await _run_claude_with_healing(
@@ -357,8 +429,13 @@ async def run_native_pro_agent(
                     dynamic_agents=dynamic_agents,
                     emit_cb=emit_cb,
                     timeout_sec=timeout_sec,
+                    model_override=model_override,
                 )
+        except AgentCancelledError:
+            raise
         except Exception as exc:
+            if project_id is not None and project_id in _CANCELLED_PROJECTS:
+                raise AgentCancelledError("Stopped by user.") from exc
             errors.append(f"{eng}: {exc}")
             if len(engines_to_try) > 1 and eng != engines_to_try[-1]:
                 await _emit(
@@ -384,16 +461,23 @@ async def _run_agy_with_healing(
     session_id: Optional[str],
     emit_cb: Optional[EventEmitter],
     timeout_sec: float,
+    model_override: Optional[str] = None,
 ) -> dict[str, Any]:
     cli = _find_cli_binary(cfg.agy_cli)
     if not cli:
         raise RuntimeError("Antigravity CLI ('agy') is not installed.")
 
     candidates = resolve_agy_candidate_chain(cli, model_tier)
+    if model_override and model_override.strip():
+        ov = model_override.strip()
+        ov_eff = None if _model_encodes_effort(ov) else _default_effort_for_tier(model_tier)
+        candidates = [(ov, ov_eff)] + [c for c in candidates if c[0] != ov]
     active_session = session_id
     last_err: Optional[Exception] = None
 
     for attempt_idx, (model_name, effort) in enumerate(candidates, start=1):
+        if project_id is not None and project_id in _CANCELLED_PROJECTS:
+            raise AgentCancelledError("Stopped by user.")
         try:
             return await _run_agy_once(
                 db=db,
@@ -410,7 +494,11 @@ async def _run_agy_with_healing(
                 emit_cb=emit_cb,
                 timeout_sec=timeout_sec,
             )
+        except AgentCancelledError:
+            raise
         except Exception as exc:
+            if project_id is not None and project_id in _CANCELLED_PROJECTS:
+                raise AgentCancelledError("Stopped by user.") from exc
             last_err = exc
             err_kind = _classify_cli_error(str(exc))
             if err_kind == "auth_required":
@@ -487,6 +575,7 @@ async def _run_agy_once(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
+    _register_proc(project_id, proc)
 
     text_chunks: list[str] = []
     tool_trace: list[dict[str, Any]] = []
@@ -537,6 +626,16 @@ async def _run_agy_once(
                 delta = su.get("text_delta")
                 if isinstance(delta, str) and delta:
                     text_chunks.append(delta)
+                    if emit_cb and project_id is not None:
+                        await emit_cb(
+                            {
+                                "type": "stream_chunk",
+                                "project_id": project_id,
+                                "role": role_label,
+                                "model": actual_model,
+                                "delta": delta.replace("\u2014", "-"),
+                            }
+                        )
                 summary = _extract_agy_tool_summary(su)
                 if summary:
                     step_counter += 1
@@ -561,12 +660,16 @@ async def _run_agy_once(
 
         await asyncio.wait_for(proc.wait(), timeout=15.0)
     finally:
+        _unregister_proc(project_id, proc)
         if proc.returncode is None:
             try:
                 proc.kill()
             except Exception:
                 pass
         await stderr_task
+
+    if project_id is not None and project_id in _CANCELLED_PROJECTS:
+        raise AgentCancelledError("Stopped by user.")
 
     if proc.returncode != 0 and not final_response and not text_chunks:
         err_tail = " | ".join(stderr_lines[-4:])[:350]
@@ -624,16 +727,22 @@ async def _run_claude_with_healing(
     dynamic_agents: Optional[dict[str, dict[str, str]]],
     emit_cb: Optional[EventEmitter],
     timeout_sec: float,
+    model_override: Optional[str] = None,
 ) -> dict[str, Any]:
     cli = _find_cli_binary(cfg.claude_code_cli)
     if not cli:
         raise RuntimeError("Claude Code CLI ('claude') is not installed.")
 
-    candidates = CLAUDE_TIER_PREFS.get(model_tier, CLAUDE_TIER_PREFS["medium"])
+    candidates = list(CLAUDE_TIER_PREFS.get(model_tier, CLAUDE_TIER_PREFS["medium"]))
+    if model_override and model_override.strip() in ("opus", "sonnet", "haiku"):
+        ov = model_override.strip()
+        candidates = [(ov, _default_effort_for_tier(model_tier)), (ov, None)] + [c for c in candidates if c[0] != ov]
     active_session = session_id
     last_err: Optional[Exception] = None
 
     for attempt_idx, (model_name, effort) in enumerate(candidates, start=1):
+        if project_id is not None and project_id in _CANCELLED_PROJECTS:
+            raise AgentCancelledError("Stopped by user.")
         try:
             return await _run_claude_once(
                 db=db,
@@ -651,7 +760,11 @@ async def _run_claude_with_healing(
                 emit_cb=emit_cb,
                 timeout_sec=timeout_sec,
             )
+        except AgentCancelledError:
+            raise
         except Exception as exc:
+            if project_id is not None and project_id in _CANCELLED_PROJECTS:
+                raise AgentCancelledError("Stopped by user.") from exc
             last_err = exc
             err_kind = _classify_cli_error(str(exc))
             if err_kind == "auth_required":
@@ -735,6 +848,7 @@ async def _run_claude_once(
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
+        _register_proc(project_id, proc)
         assert proc.stdin is not None
         proc.stdin.write(prompt.encode("utf-8"))
         await proc.stdin.drain()
@@ -791,7 +905,18 @@ async def _run_claude_once(
                     msg = frame.get("message") or {}
                     for block in msg.get("content") or []:
                         if isinstance(block, dict) and block.get("type") == "text" and block.get("text"):
-                            text_chunks.append(str(block["text"]))
+                            txt = str(block["text"])
+                            text_chunks.append(txt)
+                            if emit_cb and project_id is not None:
+                                await emit_cb(
+                                    {
+                                        "type": "stream_chunk",
+                                        "project_id": project_id,
+                                        "role": role_label,
+                                        "model": display_model,
+                                        "delta": txt.replace("\u2014", "-"),
+                                    }
+                                )
                 elif ftype == "result":
                     if frame.get("is_error"):
                         raise RuntimeError(f"Claude Code error: {frame.get('result', 'unknown')}")
@@ -803,12 +928,16 @@ async def _run_claude_once(
 
             await asyncio.wait_for(proc.wait(), timeout=15.0)
         finally:
+            _unregister_proc(project_id, proc)
             if proc.returncode is None:
                 try:
                     proc.kill()
                 except Exception:
                     pass
             await stderr_task
+
+        if project_id is not None and project_id in _CANCELLED_PROJECTS:
+            raise AgentCancelledError("Stopped by user.")
 
         if proc.returncode != 0 and not final_response and not text_chunks:
             err_tail = " | ".join(stderr_lines[-4:])[:350]

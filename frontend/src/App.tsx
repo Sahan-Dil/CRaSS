@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
-import { BookOpen, GitPullRequest, ListTodo, Plug, Workflow } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { BookOpen, FolderOpen, GitPullRequest, ListTodo, Plug, Workflow } from "lucide-react";
 import { api } from "./api";
 import { ChatPanel } from "./components/ChatPanel";
 import { ExtensionsPanel } from "./components/ExtensionsPanel";
+import { FilesPanel } from "./components/FilesPanel";
 import { GitPanel } from "./components/GitPanel";
 import { Sidebar } from "./components/Sidebar";
 import { SkillsPanel } from "./components/SkillsPanel";
@@ -11,10 +12,12 @@ import { WorkflowCanvas } from "./components/WorkflowCanvas";
 import type {
   AgentEvent,
   ChatMessage,
+  ProModelsInfo,
   ProviderStatusResponse,
   RewindResult,
   RouterSettings,
   TaskItem,
+  UploadedAttachment,
   WorkflowItem,
   WorkspaceState,
 } from "./types";
@@ -23,16 +26,23 @@ export function App() {
   const [workspace, setWorkspace] = useState<WorkspaceState | null>(null);
   const [selectedProjectId, setSelectedProjectId] = useState<number | null>(null);
   const [providerStatus, setProviderStatus] = useState<ProviderStatusResponse | null>(null);
+  const [proModels, setProModels] = useState<ProModelsInfo | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [workflows, setWorkflows] = useState<WorkflowItem[]>([]);
   const [events, setEvents] = useState<AgentEvent[]>([]);
+  const [streamingText, setStreamingText] = useState("");
   const [wsConnected, setWsConnected] = useState(false);
   const [sending, setSending] = useState(false);
   const [executingWorkflowId, setExecutingWorkflowId] = useState<number | null>(null);
   const [showRightPanel, setShowRightPanel] = useState(true);
-  const [rightTab, setRightTab] = useState<"flow" | "tasks" | "git" | "tools" | "skills">("flow");
+  const [rightTab, setRightTab] = useState<"flow" | "files" | "tasks" | "git" | "tools" | "skills">(
+    "flow"
+  );
   const [toast, setToast] = useState<{ msg: string; isError: boolean } | null>(null);
+
+  const selectedProjectIdRef = useRef<number | null>(null);
+  selectedProjectIdRef.current = selectedProjectId;
 
   const notify = useCallback((msg: string, isError = false) => {
     setToast({ msg, isError });
@@ -84,13 +94,15 @@ export function App() {
 
   useEffect(() => {
     void refreshCore();
+    api.getProModels().then(setProModels).catch(() => {});
   }, [refreshCore]);
 
   useEffect(() => {
+    setStreamingText("");
     void refreshProjectData(selectedProjectId);
   }, [selectedProjectId, refreshProjectData]);
 
-  // Live WebSocket subscription for Dynamic Workflows & Native Agent Stream
+  // Live WebSocket subscription for Dynamic Workflows, Live Token Streaming & Native Agent Stream
   useEffect(() => {
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
     const ws = new WebSocket(`${proto}//${window.location.host}/ws/events`);
@@ -103,6 +115,10 @@ export function App() {
           setEvents(data.events);
         } else if (data.type === "agent_event" && data.event) {
           setEvents((prev) => [data.event as AgentEvent, ...prev].slice(0, 80));
+        } else if (data.type === "stream_chunk" && typeof data.delta === "string") {
+          if (data.project_id === selectedProjectIdRef.current) {
+            setStreamingText((prev) => (prev + data.delta).slice(-12000));
+          }
         } else if (data.type === "workflow_update" && data.workflow) {
           const incoming = data.workflow as WorkflowItem;
           setWorkflows((prev) => {
@@ -169,6 +185,16 @@ export function App() {
     }
   };
 
+  const handleRenameProject = async (projectId: number, newName: string) => {
+    try {
+      await api.renameProject(projectId, newName);
+      await refreshCore();
+      notify(`Renamed to '${newName}'.`);
+    } catch (err) {
+      notify(String(err), true);
+    }
+  };
+
   const handleDeleteProject = async (projectId: number, deleteManagedFiles: boolean) => {
     try {
       const res = await api.deleteProject(projectId, deleteManagedFiles);
@@ -204,6 +230,17 @@ export function App() {
     }
   };
 
+  const handleStopAgent = async () => {
+    if (!selectedProjectId) return;
+    try {
+      const res = await api.stopAgent(selectedProjectId);
+      setStreamingText("");
+      notify(`Stopped active run (${res.killed_processes} process terminated).`);
+    } catch (err) {
+      notify(String(err), true);
+    }
+  };
+
   const handleToggleSetting = async (patch: Partial<RouterSettings>) => {
     try {
       await api.updateRouterSettings(patch);
@@ -218,16 +255,27 @@ export function App() {
     message: string,
     mode: "chat" | "debug" | "assign_task" | "plan_workflow",
     rawLogs: string,
-    requirePrivate: boolean
+    requirePrivate: boolean,
+    attachments: UploadedAttachment[],
+    modelOverride?: string
   ) => {
     if (!selectedProjectId) return;
     setSending(true);
+    setStreamingText("");
     if (mode === "assign_task" || mode === "plan_workflow") {
       setShowRightPanel(true);
       setRightTab("flow");
     }
     try {
-      await api.sendChat(selectedProjectId, message, mode, rawLogs, requirePrivate);
+      await api.sendChat(
+        selectedProjectId,
+        message,
+        mode,
+        rawLogs,
+        requirePrivate,
+        attachments,
+        modelOverride
+      );
       await Promise.all([refreshProjectData(selectedProjectId), refreshCore()]);
       if (mode === "plan_workflow") {
         notify("Dynamic workflow planned! Review stages & click Confirm & Execute.");
@@ -239,6 +287,7 @@ export function App() {
       notify(String(err), true);
     } finally {
       setSending(false);
+      setStreamingText("");
     }
   };
 
@@ -269,6 +318,7 @@ export function App() {
     }
   ) => {
     setExecutingWorkflowId(workflowId);
+    setStreamingText("");
     setShowRightPanel(true);
     setRightTab("flow");
     try {
@@ -281,6 +331,7 @@ export function App() {
       notify(String(err), true);
     } finally {
       setExecutingWorkflowId(null);
+      setStreamingText("");
     }
   };
 
@@ -294,11 +345,13 @@ export function App() {
         onIndexProject={handleIndexProject}
         onCreateProject={handleCreateProject}
         onCreateQuickChat={handleCreateQuickChat}
+        onRenameProject={handleRenameProject}
         onDeleteProject={handleDeleteProject}
         onToggleSetting={handleToggleSetting}
         onRefresh={() => {
           void refreshCore();
           void refreshProjectData(selectedProjectId);
+          api.getProModels().then(setProModels).catch(() => {});
         }}
       />
 
@@ -306,21 +359,25 @@ export function App() {
         project={selectedProject}
         messages={messages}
         workflows={workflows}
+        proModels={proModels}
+        streamingText={streamingText}
         sending={sending}
         executingWorkflowId={executingWorkflowId}
         showRightPanel={showRightPanel}
         onToggleRightPanel={() => setShowRightPanel((s) => !s)}
         onOpenFolder={handleOpenFolder}
         onClearChat={handleClearChat}
+        onStopAgent={handleStopAgent}
+        onNotify={notify}
         onSend={handleSendChat}
         onRewindChat={handleRewindChat}
         onExecuteWorkflow={handleExecuteWorkflow}
       />
 
       {showRightPanel && (
-        <section className="flex h-full w-[420px] shrink-0 flex-col border-l border-slate-800 bg-slate-900/70">
+        <section className="flex h-full w-[430px] shrink-0 flex-col border-l border-slate-800 bg-slate-900/70">
           {/* Embedded Control Plane Tabs */}
-          <div className="flex gap-0.5 border-b border-slate-800 p-2">
+          <div className="flex gap-0.5 border-b border-slate-800 p-1.5">
             <TabButton
               active={rightTab === "flow"}
               onClick={() => setRightTab("flow")}
@@ -328,16 +385,22 @@ export function App() {
               label="Flow"
             />
             <TabButton
+              active={rightTab === "files"}
+              onClick={() => setRightTab("files")}
+              icon={<FolderOpen className="h-3.5 w-3.5" />}
+              label="Files"
+            />
+            <TabButton
               active={rightTab === "tasks"}
               onClick={() => setRightTab("tasks")}
               icon={<ListTodo className="h-3.5 w-3.5" />}
-              label={`Tasks (${tasks.length})`}
+              label={`Tasks`}
             />
             <TabButton
               active={rightTab === "git"}
               onClick={() => setRightTab("git")}
               icon={<GitPullRequest className="h-3.5 w-3.5" />}
-              label="Git/PR"
+              label="Git"
             />
             <TabButton
               active={rightTab === "tools"}
@@ -365,6 +428,9 @@ export function App() {
                 }}
                 onNotify={notify}
               />
+            )}
+            {rightTab === "files" && (
+              <FilesPanel project={selectedProject} onNotify={notify} />
             )}
             {rightTab === "tasks" && (
               <TasksPanel
@@ -425,7 +491,7 @@ function TabButton({
     <button
       type="button"
       onClick={onClick}
-      className={`flex flex-1 items-center justify-center gap-1 rounded-lg px-1 py-1.5 text-[11px] font-medium transition ${
+      className={`flex flex-1 items-center justify-center gap-1 rounded-lg px-1 py-1.5 text-[10.5px] font-medium transition ${
         active
           ? "bg-indigo-600/25 text-indigo-200 ring-1 ring-indigo-500/40"
           : "text-slate-400 hover:bg-slate-800 hover:text-slate-200"

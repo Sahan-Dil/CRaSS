@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 import httpx
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -27,6 +27,7 @@ from app.db.schemas import (
     ProjectChatRequest,
     ProjectCreate,
     ProjectOut,
+    ProjectRenameRequest,
     ProjectSkillGenerateRequest,
     QuickChatCreateRequest,
     RouterCompleteRequest,
@@ -68,6 +69,7 @@ from app.engine.github_ops import (
 )
 from app.engine.indexer import index_workspace_codebase
 from app.engine.pipeline import approve_task_and_update_handbook, run_task_pipeline
+from app.engine.pro_orchestrator import cancel_active_runs, get_live_models_and_quota
 from app.engine.rollback import rewind_chat_to_message, rollback_task_changes
 from app.engine.scanner import scaffold_project_docs, scan_project
 from app.engine.skills import append_learned_skill, list_skills, read_skill
@@ -78,10 +80,12 @@ from app.engine.workflow_engine import (
     plan_dynamic_workflow,
 )
 from app.engine.workspace import (
+    MEDIA_EXTENSIONS,
     allocate_managed_workspace,
     create_project_in_workspace,
     discover_workspace_directories,
     extract_media_entries,
+    slugify_folder_name,
 )
 from app.engine.worktree import (
     WorktreeError,
@@ -742,11 +746,186 @@ async def post_project_chat(project_id: int, payload: ProjectChatRequest) -> dic
             raw_logs=payload.raw_logs,
             require_private=payload.require_private,
             emit_cb=hub.broadcast,
+            attachments=payload.attachments,
+            model_override=payload.model_override,
         )
     except BudgetExceededError as exc:
         raise HTTPException(status_code=429, detail=str(exc)) from exc
     except NoAvailableProviderError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.patch("/api/projects/{project_id}", response_model=ProjectOut)
+async def rename_project_api(project_id: int, payload: ProjectRenameRequest) -> dict[str, Any]:
+    project = get_db().get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    if project.get("is_default"):
+        raise HTTPException(status_code=400, detail="Default master project cannot be renamed.")
+    updated = get_db().rename_project(project_id, payload.name)
+    assert updated is not None
+    return updated
+
+
+@app.post("/api/projects/{project_id}/upload")
+async def upload_project_file(project_id: int, file: UploadFile = File(...)) -> dict[str, Any]:
+    """
+    Uploads images, videos, audio, PDFs, spreadsheets, or code files directly into
+    `<project_root>/_uploads/` so Pro CLIs (`agy`/`claude`) & workflows can inspect and process them.
+    """
+    project = get_db().get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    root = Path(project["path"]).resolve()
+    uploads_dir = root / "_uploads"
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+
+    orig_name = Path(file.filename or "upload.bin").name
+    stem = slugify_folder_name(Path(orig_name).stem)
+    ext = Path(orig_name).suffix.lower()[:16]
+    candidate = uploads_dir / f"{stem}{ext}"
+    idx = 2
+    while candidate.exists():
+        candidate = uploads_dir / f"{stem}-{idx}{ext}"
+        idx += 1
+
+    data = await file.read()
+    max_bytes = 50 * 1024 * 1024  # 50 MB ceiling
+    if len(data) > max_bytes:
+        raise HTTPException(status_code=413, detail="File exceeds 50 MB upload limit.")
+    candidate.write_bytes(data)
+
+    rel_path = str(candidate.relative_to(root)).replace("\\", "/")
+    media_type = MEDIA_EXTENSIONS.get(ext, "file")
+    return {
+        "rel_path": rel_path,
+        "abs_path": str(candidate),
+        "filename": candidate.name,
+        "original_name": orig_name,
+        "content_type": file.content_type or "application/octet-stream",
+        "media_type": media_type,
+        "size_bytes": len(data),
+    }
+
+
+@app.post("/api/projects/{project_id}/stop")
+async def stop_project_agent(project_id: int) -> dict[str, Any]:
+    """Immediately kills any running `agy`/`claude` agent subprocess for this project."""
+    if not get_db().get_project(project_id):
+        raise HTTPException(status_code=404, detail="Project not found")
+    res = cancel_active_runs(project_id)
+    ev = get_db().record_event(
+        role="human",
+        status="stopped_agent",
+        message=f"User stopped active agent run ({res['killed_processes']} process(es) terminated).",
+        project_id=project_id,
+        model_tier="control",
+    )
+    await hub.broadcast({"type": "agent_event", "event": ev})
+    return res
+
+
+@app.get("/api/projects/{project_id}/tree")
+async def list_project_files_tree(
+    project_id: int,
+    subpath: str = Query(default=""),
+    limit: int = Query(default=200, ge=1, le=500),
+) -> dict[str, Any]:
+    """Lists workspace/output/upload files & artifacts for the Files Browser tab."""
+    project = get_db().get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    root = Path(project["path"]).resolve()
+    target = (root / subpath.strip().lstrip("/\\")).resolve() if subpath.strip() else root
+    try:
+        target.relative_to(root)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail="Path outside project root") from exc
+    if not target.exists():
+        return {"root": str(root), "files": []}
+
+    skip = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", ".next", ".pytest_cache"}
+    text_exts = {".txt", ".md", ".json", ".csv", ".py", ".js", ".ts", ".tsx", ".jsx", ".html", ".css", ".sql", ".yml", ".yaml", ".xml", ".sh", ".ps1", ".bat", ".log"}
+    items: list[dict[str, Any]] = []
+    for p in sorted(target.rglob("*"), key=lambda x: (not x.is_file(), str(x).lower())):
+        if len(items) >= limit:
+            break
+        if any(part in skip for part in p.parts):
+            continue
+        if not p.is_file():
+            continue
+        rel = str(p.relative_to(root)).replace("\\", "/")
+        ext = p.suffix.lower()
+        st = p.stat()
+        items.append(
+            {
+                "rel_path": rel,
+                "filename": p.name,
+                "folder": str(Path(rel).parent).replace("\\", "/"),
+                "ext": ext,
+                "media_type": MEDIA_EXTENSIONS.get(ext, "text" if ext in text_exts else "file"),
+                "size_bytes": st.st_size,
+                "modified_ts": st.st_mtime,
+            }
+        )
+    # Sort newest generated/uploaded files first!
+    items.sort(key=lambda x: x["modified_ts"], reverse=True)
+    return {"root": str(root), "files": items}
+
+
+@app.get("/api/projects/{project_id}/file-text")
+async def read_project_file_text(project_id: int, path: str = Query(...)) -> dict[str, Any]:
+    """Reads text/code/markdown artifact preview safely inside project root."""
+    project = get_db().get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    root = Path(project["path"]).resolve()
+    cleaned = path.strip().lstrip("/\\")
+    if not cleaned or ".." in Path(cleaned).parts:
+        raise HTTPException(status_code=400, detail="Invalid path")
+    target = (root / cleaned).resolve()
+    try:
+        target.relative_to(root)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail="Access denied") from exc
+    if not target.exists() or not target.is_file():
+        raise HTTPException(status_code=404, detail="File not found")
+    content = target.read_text(encoding="utf-8", errors="replace")[:40000]
+    return {"rel_path": cleaned, "filename": target.name, "content": content, "truncated": target.stat().st_size > 40000}
+
+
+@app.delete("/api/projects/{project_id}/files/{file_path:path}")
+async def delete_project_artifact_file(project_id: int, file_path: str) -> dict[str, Any]:
+    """Safely deletes a file inside `_uploads/`, `outputs/`, or any CRaSS-managed workspace."""
+    project = get_db().get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    root = Path(project["path"]).resolve()
+    cleaned = file_path.strip().lstrip("/\\")
+    if not cleaned or ".." in Path(cleaned).parts:
+        raise HTTPException(status_code=400, detail="Invalid path")
+    target = (root / cleaned).resolve()
+    try:
+        rel = target.relative_to(root)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail="Access denied") from exc
+
+    allowed_prefix = rel.parts[0].lower() in ("_uploads", "outputs", "prompts") if rel.parts else False
+    if not project.get("is_managed_workspace") and not allowed_prefix:
+        raise HTTPException(
+            status_code=403,
+            detail="For safety, only files in _uploads/, outputs/, or managed chats can be deleted from the UI.",
+        )
+    if not target.exists() or not target.is_file():
+        raise HTTPException(status_code=404, detail="File not found")
+    target.unlink()
+    return {"deleted": True, "rel_path": cleaned}
+
+
+@app.get("/api/pro/models")
+async def api_pro_models_and_quota() -> dict[str, Any]:
+    """Returns live discovered Antigravity/Claude models & real `agy usage` quota."""
+    return get_live_models_and_quota(settings)
 
 
 # ------------------------------------------------------------------------------
